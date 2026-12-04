@@ -1,12 +1,23 @@
-{
-  "name": "vk-local",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "start": "electron ."
-  },
-  "dependencies": {
-    "better-sqlite3": "^13.2.0"
-  }
+﻿{
+    "name":  "vk-local",
+    "version":  "0.1.0",
+    "private":  true,
+    "type":  "module",
+    "dependencies":  {
+                         "better-sqlite3":  "^13.2.0"
+                     },
+    "devDependencies":  {
+                            "electron":  "^45.6.1"
+                        },
+    "main":  "main.cjs",
+    "scripts":  {
+                    "start":  "electron .",
+                    "dist":  "electron-builder --win"
+                },
+    "pnpm":  {
+                 "onlyBuiltDependencies":  [
+                                               "electron",
+                                               "better-sqlite3"
+                                           ]
+             }
 }
