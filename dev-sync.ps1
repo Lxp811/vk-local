@@ -33,6 +33,9 @@ Write-Output "synced -> $run"
 if ($Launch) {
   Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
   # 必须用绝对路径的 app 目录：相对 '.' + 工作目录组合会让 electron 静默 exit 0
-  Start-Process -FilePath "$run\electron-dist\electron.exe" -ArgumentList "`"$run`"" -WorkingDirectory $run
+  # --no-sandbox：本机环境下托盘/GPU 初始化需要它
+  # 注意：路径变量直接传（pwsh 自动处理空格），不要手动包引号——字面引号会导致闪退 0
+  # --enable-logging 必须带：无控制台启动时 stderr 句柄为空，Chromium 日志初始化会静默崩进程
+  Start-Process -FilePath "$run\electron-dist\electron.exe" -ArgumentList $run, '--no-sandbox', '--enable-logging' -WorkingDirectory $run
   Write-Output 'launched'
 }

@@ -87,7 +87,7 @@ function showQuickAdd() {
 function openSettings() {
   if (settingsWin) { settingsWin.show(); settingsWin.focus(); return; }
   settingsWin = new BrowserWindow({
-    width: 480, height: 340, resizable: false,
+    width: 480, height: 340, resizable: false, alwaysOnTop: true,
     webPreferences: { preload: path.join(app.getAppPath(), "preload.cjs") },
   });
   settingsWin.loadFile("settings.html");
