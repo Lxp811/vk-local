@@ -1,0 +1,12 @@
+{
+  "name": "vk-local",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0"
+  }
+}
