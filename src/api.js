@@ -1,4 +1,4 @@
-﻿// 精简自 vikunja-pm/secretary/pm/src/api.mjs（同作者已 TDD 验证），语义不改。
+// 精简自 vikunja-pm/secretary/pm/src/api.mjs（同作者已 TDD 验证），语义不改。
 // vk-local M0 只需要：解析默认项目 + 建任务。
 
 export class ApiError extends Error {
@@ -25,6 +25,7 @@ export function createApi({ baseUrl, token, fetchImpl = fetch }) {
         "Content-Type": "application/json",
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000), // 网络调用永不无限挂
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");

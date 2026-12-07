@@ -1,11 +1,12 @@
 // 主进程用 CJS：require("electron") 才能命中 Electron 内建模块（ESM 下会被
 // node_modules 里的 electron 包遮蔽成空对象，探针实证）。业务模块是 ESM，
 // 用动态 import() 装载。
+// 启动诊断 bootlog：写 bootlog.txt，稳定后可删 bootLog 调用。
 const { app, Tray, Menu, globalShortcut, BrowserWindow, ipcMain, nativeImage } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 
-let Outbox, loadConfig, saveConfig, createApi, flushOnce;
+let Outbox, createApi, flushOnce;
 let tray = null;
 let quickWin = null;
 let settingsWin = null;
@@ -18,27 +19,47 @@ let flushTimer = null;
 let flushing = false;
 let hotkeyOk = false;
 
-// 启动诊断：逐层标记（稳定后删除）
-const bootLog = (m) => { try { require("node:fs").appendFileSync(path.join(__dirname, "bootlog.txt"), `${new Date().toISOString()} ${m}\n`); } catch {} };
-bootLog("M0: main.cjs 执行");
+const HOTKEY = "Alt+Shift+V";
+const configDir = () => app.getPath("userData");
+
+// 配置读写（内联实现：config.js 是 ESM，主进程 CJS 用 fs 直接读写同一文件）
+function readConfig() {
+  try {
+    // 剥 UTF-8 BOM（Set-Content -Encoding utf8 会带 BOM，JSON.parse 会炸）
+    const raw = fs.readFileSync(path.join(configDir(), "config.json"), "utf8").replace(/^\uFEFF/, "");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+function writeConfigFile(patch) {
+  fs.mkdirSync(configDir(), { recursive: true });
+  const cur = readConfig() || {};
+  const merged = { ...cur, ...patch };
+  fs.writeFileSync(path.join(configDir(), "config.json"), JSON.stringify(merged, null, 2));
+  return merged;
+}
 
 async function loadModules() {
   ({ Outbox } = await import("./src/outbox.js"));
-  ({ loadConfig, saveConfig } = await import("./src/config.js"));
   ({ createApi } = await import("./src/api.js"));
   ({ flushOnce } = await import("./src/flush.js"));
 }
 
-const configDir = () => app.getPath("userData");
+const bootLog = (m) => {
+  try {
+    fs.appendFileSync(path.join(__dirname, "bootlog.txt"), `${new Date().toISOString()} ${m}\n`);
+  } catch {}
+};
 
 function initOutbox() {
-  fs.mkdirSync(configDir(), { recursive: true }); // 首运行时 userData 目录尚不存在
-  outbox = new Outbox(path.join(configDir(), "outbox.db"));
+  fs.mkdirSync(configDir(), { recursive: true });
+  const dbFile = (config && config.outboxDb) || "outbox.db";
+  outbox = new Outbox(path.join(configDir(), dbFile));
 }
 
 function initApi() {
-  config = loadConfig(configDir());
-  if (!config) return false;
+  if (!config || !config.token) return false;
   api = createApi({ baseUrl: config.baseUrl, token: config.token });
   return true;
 }
@@ -103,7 +124,11 @@ function registerHotkey() {
 }
 
 async function updateTray() {
-  if (tray) rebuildTrayMenu();
+  try {
+    if (tray) rebuildTrayMenu();
+  } catch (err) {
+    console.error("[vk-local] tray:", err.message);
+  }
 }
 
 async function tryFlush() {
@@ -131,23 +156,30 @@ function scheduleFlush() {
 }
 
 ipcMain.handle("quick-add", async (_e, title) => {
-  const t = String(title ?? "").trim();
-  if (!t) return { mode: "empty" };
-  const { id } = outbox.enqueue(t);
-  let result = { mode: "queued", queue: outbox.counts().queue };
-  if (projectId) {
-    try {
-      const task = await api.createTask({ projectId, title: t });
-      outbox.markSent(id);
-      result = { mode: "sent", taskId: task.id, id };
-    } catch (err) {
-      outbox.markFailed(id, err.message);
-      result = { mode: "queued", queue: outbox.counts().queue, error: err.message };
+  bootLog(`quick-add: ${String(title).slice(0, 30)}`);
+  try {
+    const t = String(title ?? "").trim();
+    if (!t) return { mode: "empty" };
+    const { id } = outbox.enqueue(t);
+    let result = { mode: "queued", queue: outbox.counts().queue };
+    if (projectId) {
+      try {
+        const task = await api.createTask({ projectId, title: t });
+        outbox.markSent(id);
+        result = { mode: "sent", taskId: task.id, id };
+      } catch (err) {
+        outbox.markFailed(id, err.message);
+        result = { mode: "queued", queue: outbox.counts().queue, error: err.message };
+      }
     }
+    await updateTray();
+    if (!projectId) tryFlush();
+    bootLog(`quick-add done: ${result.mode}`);
+    return result;
+  } catch (err) {
+    bootLog(`quick-add ERROR: ${err.message}`);
+    return { mode: "error", error: err.message };
   }
-  await updateTray();
-  if (!projectId) tryFlush();
-  return result;
 });
 
 ipcMain.handle("get-config", () => ({
@@ -156,7 +188,7 @@ ipcMain.handle("get-config", () => ({
   hasToken: !!config?.token,
 }));
 ipcMain.handle("save-config", async (_e, patch) => {
-  config = saveConfig(configDir(), patch);
+  config = writeConfigFile(patch);
   api = createApi({ baseUrl: config.baseUrl, token: config.token });
   projectId = null;
   failureStreak = 0;
@@ -171,7 +203,6 @@ ipcMain.handle("save-config", async (_e, patch) => {
 ipcMain.handle("counts", () => outbox?.counts() ?? { queue: 0, sent: 0, failed: 0 });
 
 const gotLock = app.requestSingleInstanceLock();
-bootLog(`M1: gotLock=${gotLock}`);
 if (!gotLock) {
   app.quit();
 } else {
@@ -180,6 +211,7 @@ if (!gotLock) {
     bootLog("M2: whenReady");
     await loadModules();
     bootLog("M3: loadModules 完成");
+    config = readConfig();
     initOutbox();
     bootLog("M4: initOutbox 完成");
     createTray();
