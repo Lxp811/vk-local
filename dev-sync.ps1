@@ -11,8 +11,10 @@
 param([switch]$Launch)
 $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
-# 每次启动用全新目录：DSH 沙箱代理会钉住用过的目录（二次启动崩），时间戳目录永不复用
-$run = Join-Path $env:LOCALAPPDATA "vk-local-run\run-$(Get-Date -Format yyyyMMddHHmmss)"
+# Fresh dir per launch: the DSH sandbox broker pins used dirs (2nd launch
+# crashes); never reuse a dir. Hardcoded base - do NOT rely on env vars
+# (LOCALAPPDATA is empty in the spawned powershell child on this machine).
+$run = Join-Path 'C:\Users\24207\AppData\Local' "vk-local-run\run-$(Get-Date -Format yyyyMMddHHmmss)"
 $keepNames = @('electron-dist', 'node_modules')
 $excludeNames = @('node_modules', '.git', '.superpowers', 'release',
   'perr.txt', 'perr2.txt', 'perr3.txt', 'boot-err.txt', 'out.txt',
