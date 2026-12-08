@@ -1,7 +1,7 @@
-﻿node_modules/
+node_modules/
 dist/
 release/
 electron-dist/
 .env
-*.log
-*.txt
+/*.log
+/*.txt
