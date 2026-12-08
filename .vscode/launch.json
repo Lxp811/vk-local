@@ -1,0 +1,48 @@
+﻿{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "app-debug",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "${workspaceFolder}\\electron-dist\\electron.exe",
+      "runtimeArgs": ["${workspaceFolder}", "--no-sandbox"],
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "test-outbox",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}\\test\\outbox.test.mjs",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "test-collect",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}\\test\\collect.test.mjs",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "test-flush",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}\\test\\flush.test.mjs",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "test-api",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}\\test\\api.test.mjs",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "test-config",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}\\test\\config.test.mjs",
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}
