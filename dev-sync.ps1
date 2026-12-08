@@ -5,8 +5,8 @@
 # WHY ASCII-only: powershell -File reads BOM-less UTF-8 as ANSI, Chinese
 # strings break the parser. Keep this file ASCII-only.
 # NOTE: every Remove/Copy uses -EA SilentlyContinue (EAP=Stop would terminate
-# on locked files left by a just-killed electron); electron-dist is REUSED if
-# locked (same pinned version).
+# on locked files left by a just-killed electron); electron-dist is excluded
+# from step 1 (single copy in step 2, verified below).
 # Usage: powershell -File dev-sync.ps1 [-Launch]
 param([switch]$Launch)
 $ErrorActionPreference = 'Stop'
@@ -15,8 +15,8 @@ $src = $PSScriptRoot
 # crashes); never reuse a dir. Hardcoded base - do NOT rely on env vars
 # (LOCALAPPDATA is empty in the spawned powershell child on this machine).
 $run = Join-Path 'C:\Users\24207\AppData\Local' "vk-local-run\run-$(Get-Date -Format yyyyMMddHHmmss)"
-$keepNames = @('electron-dist', 'node_modules')
-$excludeNames = @('node_modules', '.git', '.superpowers', 'release', '.vscode')
+$keepNames = @('node_modules')
+$excludeNames = @('node_modules', '.git', '.superpowers', 'release', '.vscode', 'electron-dist')
 $excludePatterns = @('*.txt', '*.log')
 
 # 0. kill stray electron (its children release files asynchronously)
@@ -58,6 +58,10 @@ $elecSrc = if (Test-Path (Join-Path $src 'electron-dist\electron.exe')) {
 }
 Remove-Item "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item $elecSrc "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
+# -EA SilentlyContinue above must not hide a missing runtime: fail loudly instead
+if (-not (Test-Path "$run\electron-dist\electron.exe")) {
+  throw "electron runtime missing after copy (src=$elecSrc)"
+}
 
 # 3. better-sqlite3 (v13 ships napi prebuilds for all platforms; no rebuild)
 New-Item -ItemType Directory -Force -Path "$run\node_modules" | Out-Null
