@@ -33,17 +33,25 @@ foreach ($item in (Get-ChildItem $src -Force | Where-Object { $_.Name -notin $ex
   Copy-Item $item.FullName (Join-Path $run $item.Name) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 2. electron binary: reuse pinned dist if locked, else fresh copy
-Remove-Item "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
-if (-not (Test-Path "$run\electron-dist\electron.exe")) {
-  New-Item -ItemType Directory -Force -Path "$run\electron-dist" | Out-Null
-  Copy-Item "$src\node_modules\electron\dist" "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
+# 2. electron binary: copy the REAL dir (pnpm top-level entries are junctions;
+#    Copy-Item on a junction produces a broken partial copy - robocopy-style
+#    real-content copy required)
+function Resolve-RealPath($link) {
+  $i = Get-Item $link -ErrorAction Stop
+  if ($i.LinkType -and $i.Target) {
+    $t = $i.Target
+    if ($t -is [array]) { $t = $t[0] }
+    return $t
+  }
+  return $i.FullName
 }
+$elecReal = Resolve-RealPath (Join-Path $src 'node_modules\electron')
+Remove-Item "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $elecReal 'dist') "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
 
 # 3. better-sqlite3 (v13 ships napi prebuilds for all platforms; no rebuild)
 New-Item -ItemType Directory -Force -Path "$run\node_modules" | Out-Null
-$bsReal = (Resolve-Path "$src\node_modules\better-sqlite3").Path
-Remove-Item "$run\node_modules\better-sqlite3" -Recurse -Force -ErrorAction SilentlyContinue
+$bsReal = Resolve-RealPath (Join-Path $src 'node_modules\better-sqlite3')
 Copy-Item $bsReal "$run\node_modules\better-sqlite3" -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Output "synced -> $run"

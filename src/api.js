@@ -47,5 +47,12 @@ export function createApi({ baseUrl, token, fetchImpl = fetch }) {
     return call("PUT", `/api/v1/projects/${projectId}/tasks`, { title });
   }
 
-  return { resolveDefaultProject, createTask };
+  // 全部未完成任务（含零日期占位；groupTasks 会把 0001-01-01 视为无到期日排除）
+  async function listOpenDueTasks() {
+    const q = `filter=${encodeURIComponent("done = false")}&per_page=50&page=1`;
+    const rows = await call("GET", `/api/v1/tasks?${q}`);
+    return rows.filter((t) => t.due_date && !t.due_date.startsWith("0001-01-01"));
+  }
+
+  return { resolveDefaultProject, createTask, listOpenDueTasks };
 }

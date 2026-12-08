@@ -1,9 +1,9 @@
-﻿appId: io.lxp.vk-local
+appId: io.lxp.vk-local
 productName: vk-local
 directories:
   output: release
 files:
-  - main.js
+  - main.cjs
   - preload.cjs
   - src/**/*
   - quick-add.html
@@ -14,3 +14,10 @@ files:
   - package.json
 win:
   target: nsis
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: vk-local

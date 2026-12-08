@@ -47,6 +47,26 @@
 - CORS 响应头已含桌面来源；`Inbox/Ideas` 是标题含斜杠的单一项目（解析时全路径精确匹配优先）
 - **pwsh 5.1 调 curl.exe 传 JSON 会吞内嵌双引号**（服务器收到 `{title:x}` 这种非法 JSON，报 Invalid model 2004）——body 里的引号必须写成 `\"`（如 `-d '{\"title\":\"x\"}'`），或者干脆用 Node fetch 发请求
 
+## 环境坑账（2026-12-04 打包实战补录，代价都很真实）
+
+| 坑 | 事实与对策 |
+|---|---|
+| **E: 卷禁跑真 Electron** | E: 卷上执行 electron.exe（GUI 模式）原生秒崩 0xc0000005（WER 实证）；run-as-node 模式又正常；C:/D: 卷正常。→ 运行副本一律放 C:/D:，用 `dev-sync.ps1` 同步＋启动 |
+| **DSH 会话 ELECTRON_RUN_AS_NODE=1** | DSH（Electron 应用）给子 shell 注入此变量，electron.exe 退化成纯 Node → require('electron') 拿到 npm 包的路径字符串。启动前必须 `Remove-Item Env:\ELECTRON_RUN_AS_NODE` |
+| **pnpm 顶层是 junction** | `node_modules\electron`、`better-sqlite3` 都是 junction；Copy-Item 复制链接会产出残缺副本 → 用 `(Get-Item $link).Target` / `Resolve-Path` 解析到 .pnpm 真实路径再复制 |
+| **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |
+| **package.json 的 name 决定 userData** | name 错了配置和数据库就到别的目录去了（name="p" 时配置在 %APPDATA%\p）。必须为 `vk-local` |
+| **沙箱写授权不稳定** | DSH 会话对工作区外目录的写入授权时好时坏（pinning），连续操作可能中途被拒 → 关键写操作拆小步重试；打包/安装类操作让用户在自己的终端执行 |
+| **首运行 userData 目录不存在** | better-sqlite3 开库前必须 `fs.mkdirSync(userData, {recursive:true})` |
+| **pwsh -File 按 ANSI 读无 BOM UTF-8** | 脚本里的中文字符串会吃掉引号炸解析器 → dev-sync.ps1 全 ASCII |
+
+## 打包与安装
+
+- `pnpm dist` → `release\vk-local Setup x.x.x.exe`（NSIS，可选安装目录，桌面＋开始菜单快捷方式）
+- **推荐安装位置**：`D:\001_program_exe\vk-local`（安装时可自选目录）
+- 打包配置：`electron-builder.yml`（files 含 main.cjs——注意不是 main.js；nsis 段 allowToChangeInstallationDirectory）
+- 打包如遇下载失败，设环境变量：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`、`ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/`
+
 ## 可复用代码
 
 - 参考实现（同作者、已 TDD、真机验证）：`E:\001_program_code\258_Ai_work\004_AI_Work\vikunja-pm\secretary\pm\src\api.mjs`

@@ -87,22 +87,20 @@ function createTray() {
 }
 
 function toggleQuickAdd() {
-  if (quickWin && quickWin.isVisible()) { quickWin.hide(); return; }
+  if (quickWin && !quickWin.isDestroyed() && quickWin.isVisible()) { quickWin.hide(); return; }
   showQuickAdd();
 }
 
 function showQuickAdd() {
-  if (!quickWin) {
-    quickWin = new BrowserWindow({
-      width: 380, height: 160, show: false, frame: false, alwaysOnTop: true,
-      skipTaskbar: true, resizable: false,
-      webPreferences: { preload: path.join(app.getAppPath(), "preload.cjs") },
-    });
-    quickWin.loadFile("quick-add.html");
-    quickWin.on("blur", () => quickWin.hide());
-  }
-  quickWin.show();
-  quickWin.focus();
+  if (quickWin && !quickWin.isDestroyed()) { quickWin.show(); quickWin.focus(); return; }
+  quickWin = new BrowserWindow({
+    width: 380, height: 160, show: false, frame: false, alwaysOnTop: true,
+    skipTaskbar: true, resizable: false,
+    webPreferences: { preload: path.join(app.getAppPath(), "preload.cjs") },
+  });
+  quickWin.loadFile("quick-add.html");
+  quickWin.on("closed", () => { quickWin = null; });
+  quickWin.on("blur", () => { if (quickWin && !quickWin.isDestroyed()) quickWin.hide(); });
 }
 
 function openSettings() {
