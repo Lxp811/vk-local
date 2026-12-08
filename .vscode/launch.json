@@ -5,9 +5,17 @@
       "name": "app-debug",
       "type": "node",
       "request": "launch",
-      "runtimeExecutable": "${workspaceFolder}\\electron-dist\\electron.exe",
-      "runtimeArgs": ["${workspaceFolder}", "--no-sandbox"],
-      "cwd": "${workspaceFolder}"
+      "cwd": "${workspaceFolder}",
+      "runtimeExecutable": "${workspaceFolder}\\node_modules\\.bin\\electron.CMD",
+      "args": ["--no-sandbox", "."],
+      "outputCapture": "std"
+    },
+    {
+      "name": "app-attach-9229",
+      "type": "node",
+      "request": "attach",
+      "port": 9229,
+      "skipFiles": ["<node_internals>/**"]
     },
     {
       "name": "test-outbox",
