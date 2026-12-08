@@ -36,7 +36,7 @@
 | CORS | 已实测放行桌面应用来源 `http://127.0.0.1:45735`（v2.8 默认即含） |
 | API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/vk-local/config.json`，**不入 git** |
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
-| electron-dist/ | 仓库根的 electron 运行副本（v45.6.1），VSCode 调试配置 app-debug（.vscode/launch.json）与 dev-sync.ps1 的复制源；勿删，.gitignore 已忽略不入库。**pnpm 的 electron 包内可能没有 dist/**（postinstall 下载未落地），运行时以根目录这份为准；若误删重建：设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/` 后 `pnpm rebuild electron`（@electron/get 同样吃该镜像） |
+| electron-dist/ | 仓库根的 electron 运行副本（v45.6.1），dev-sync.ps1 的首选复制源；勿删，.gitignore 已忽略不入库。VSCode 调试 `app-debug`（.vscode/launch.json）走 Electron 官方配方 `node_modules\.bin\electron.CMD`；pnpm 包的 dist 于 2026-12-08 用 `node "node_modules\.pnpm\electron@45.6.1\node_modules\electron\install.js"` 重建（**静默成功，只在出错时打印**；下载失败时设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`，本机缓存里已有 45.6.1 的 zip） |
 | 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
@@ -53,7 +53,8 @@
 
 | 坑 | 事实与对策 |
 |---|---|
-| **E: 卷禁跑真 Electron** | E: 卷上执行 electron.exe（GUI 模式）原生秒崩 0xc0000005（WER 实证于 2026-12-04 DSH 会话；VSCode 里经 launch.json 跑仓库根副本已实证可用）；run-as-node 模式又正常；C:/D: 卷正常。→ dev-sync 运行副本一律放 C:/D:，用 `dev-sync.ps1` 同步＋启动 |
+| **E: 卷禁跑真 Electron（2026-12-08 更正：真因是低完整性标签，见下行）** | E: 卷上执行 electron.exe（GUI 模式）原生秒崩 0xc0000005（WER 实证于 2026-12-04 DSH 会话；VSCode 里经 launch.json 跑仓库根副本已实证可用）；run-as-node 模式又正常；C:/D: 卷正常。→ dev-sync 运行副本一律放 C:/D:，用 `dev-sync.ps1` 同步＋启动 |
+| **真因：工作区带低完整性标签（2026-12-08 因果验证）** | 不是 E: 卷的问题：`E:\001_program_code\258_Ai_work` 带可继承的**低完整性标签**（`icacls` 可见 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`；来源未证实，推测是某代理沙箱 pin 可写目录时打的，同处还有一条 `S-1-4-…` 写权限 ACE），其下所有 exe 都继承。**普通权限启动带低完整性标签的 exe → 进程被降为 Low 完整性 → 写不了 %APPDATA% 等中完整性位置**（EPERM / 拒绝访问 0x5）→ `requestSingleInstanceLock()` 建 lockfile 失败 → `app.quit()` → **退出码 0、零输出、bootlog 不新增**。管理员启动的进程未见降级（15:53 管理员 VS Code 下同一份 exe 正常写入 userData）；同一份 exe 复制到 C:/D:（无标签）后普通权限也正常——这才是"dev-sync 运行副本放 C:/D:"有效的原因，12-04 记的 0xc0000005 秒崩多半同源。验证：给 C: 副本打 Low 标签即复现，改回 Medium 即恢复。**已用实验排除：Defender（CFA 关、无 ASR、MPLog 无记录）、深信服、联想/微软电脑管家——别再往安全软件方向查。** → 对策（均未实施，待定）：① 调试用管理员 VS Code（已实证）；② 运行副本放 C:/D:（VSCode 可用 `ELECTRON_OVERRIDE_DIST_PATH` 指过去）；③ `icacls "E:\001_program_code\258_Ai_work" /setintegritylevel (OI)(CI)M` 重设标签（若沙箱依赖该标签写工作区，需重新 pin） |
 | **DSH 会话 ELECTRON_RUN_AS_NODE=1** | DSH（Electron 应用）给子 shell 注入此变量，electron.exe 退化成纯 Node → require('electron') 拿到 npm 包的路径字符串。启动前必须 `Remove-Item Env:\ELECTRON_RUN_AS_NODE` |
 | **pnpm 顶层是 junction** | `node_modules\electron`、`better-sqlite3` 都是 junction；Copy-Item 复制链接会产出残缺副本 → 用 `(Get-Item $link).Target` / `Resolve-Path` 解析到 .pnpm 真实路径再复制 |
 | **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |
@@ -61,6 +62,8 @@
 | **沙箱写授权不稳定** | DSH 会话对工作区外目录的写入授权时好时坏（pinning），连续操作可能中途被拒 → 关键写操作拆小步重试；打包/安装类操作让用户在自己的终端执行 |
 | **首运行 userData 目录不存在** | better-sqlite3 开库前必须 `fs.mkdirSync(userData, {recursive:true})` |
 | **pwsh -File 按 ANSI 读无 BOM UTF-8** | 脚本里的中文字符串会吃掉引号炸解析器 → dev-sync.ps1 全 ASCII |
+| **VS Code 单实例：管理员启动被转交** | VS Code 已在运行时再"以管理员身份运行"，新进程只把窗口转交给已运行的实例（`%APPDATA%\Code\code.lock`）后退出，新窗口仍是普通权限，F5 的调试对象没有提权。→ 先关闭全部 VS Code 窗口再管理员启动；自查：在该窗口的集成终端跑 `whoami /groups \| findstr Mandatory`（High 才是管理员） |
+| **排查"启动秒退"** | ① 先看 `icacls <exe>` 有无 Mandatory Label，再看进程完整性级别（node 模式下 `child_process.execSync('whoami /groups')`）；② `--enable-logging=stderr` 能让 Chromium 把 `Lock file can not be created` 打出来（默认在控制台里是静默的）；③ 带 `--inspect-brk` 启动的进程"存活"只是暂停在首行，不能当启动成功证据；④ PowerShell 工具命令里写中文会撞上上面那条 ANSI 解析坑 |
 
 ## 打包与安装
 
