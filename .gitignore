@@ -1,6 +1,7 @@
 ﻿node_modules/
 dist/
 release/
+electron-dist/
 .env
 *.log
-perr*.txt
+*.txt
