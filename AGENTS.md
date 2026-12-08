@@ -36,6 +36,8 @@
 | CORS | 已实测放行桌面应用来源 `http://127.0.0.1:45735`（v2.8 默认即含） |
 | API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/vk-local/config.json`，**不入 git** |
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
+| electron-dist/ | 仓库根的 electron 运行副本（v45.6.1），VSCode 调试配置 app-debug（.vscode/launch.json）与 dev-sync.ps1 的复制源；勿删，.gitignore 已忽略不入库。**pnpm 的 electron 包内可能没有 dist/**（postinstall 下载未落地），运行时以根目录这份为准 |
+| 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
 
