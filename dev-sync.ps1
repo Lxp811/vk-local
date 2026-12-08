@@ -16,9 +16,8 @@ $src = $PSScriptRoot
 # (LOCALAPPDATA is empty in the spawned powershell child on this machine).
 $run = Join-Path 'C:\Users\24207\AppData\Local' "vk-local-run\run-$(Get-Date -Format yyyyMMddHHmmss)"
 $keepNames = @('electron-dist', 'node_modules')
-$excludeNames = @('node_modules', '.git', '.superpowers', 'release',
-  'perr.txt', 'perr2.txt', 'perr3.txt', 'boot-err.txt', 'out.txt',
-  'electron-debug.log', 'elog.txt', 'bootlog.txt')
+$excludeNames = @('node_modules', '.git', '.superpowers', 'release', '.vscode')
+$excludePatterns = @('*.txt', '*.log')
 
 # 0. kill stray electron (its children release files asynchronously)
 Get-Process electron -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -29,7 +28,10 @@ New-Item -ItemType Directory -Force -Path $run | Out-Null
 Get-ChildItem $run -Force -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -notin $keepNames } |
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-foreach ($item in (Get-ChildItem $src -Force | Where-Object { $_.Name -notin $excludeNames })) {
+foreach ($item in (Get-ChildItem $src -Force | Where-Object {
+  $n = $_.Name
+  ($n -notin $excludeNames) -and (@($excludePatterns | Where-Object { $n -like $_ }).Count -eq 0)
+})) {
   Copy-Item $item.FullName (Join-Path $run $item.Name) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -46,8 +48,16 @@ function Resolve-RealPath($link) {
   return $i.FullName
 }
 $elecReal = Resolve-RealPath (Join-Path $src 'node_modules\electron')
+# source: repo-root electron-dist is the known-good runtime (launch.json
+# app-debug uses the same dir; the pnpm pkg may lack dist/ when its
+# postinstall download was skipped), pnpm pkg dist is the fresh-clone fallback
+$elecSrc = if (Test-Path (Join-Path $src 'electron-dist\electron.exe')) {
+  Join-Path $src 'electron-dist'
+} else {
+  Join-Path $elecReal 'dist'
+}
 Remove-Item "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $elecReal 'dist') "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
+Copy-Item $elecSrc "$run\electron-dist" -Recurse -Force -ErrorAction SilentlyContinue
 
 # 3. better-sqlite3 (v13 ships napi prebuilds for all platforms; no rebuild)
 New-Item -ItemType Directory -Force -Path "$run\node_modules" | Out-Null
