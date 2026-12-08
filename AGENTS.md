@@ -36,7 +36,7 @@
 | CORS | 已实测放行桌面应用来源 `http://127.0.0.1:45735`（v2.8 默认即含） |
 | API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/vk-local/config.json`，**不入 git** |
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
-| electron-dist/ | 仓库根的 electron 运行副本（v45.6.1），VSCode 调试配置 app-debug（.vscode/launch.json）与 dev-sync.ps1 的复制源；勿删，.gitignore 已忽略不入库。**pnpm 的 electron 包内可能没有 dist/**（postinstall 下载未落地），运行时以根目录这份为准 |
+| electron-dist/ | 仓库根的 electron 运行副本（v45.6.1），VSCode 调试配置 app-debug（.vscode/launch.json）与 dev-sync.ps1 的复制源；勿删，.gitignore 已忽略不入库。**pnpm 的 electron 包内可能没有 dist/**（postinstall 下载未落地），运行时以根目录这份为准；若误删重建：设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/` 后 `pnpm rebuild electron`（@electron/get 同样吃该镜像） |
 | 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
@@ -53,7 +53,7 @@
 
 | 坑 | 事实与对策 |
 |---|---|
-| **E: 卷禁跑真 Electron** | E: 卷上执行 electron.exe（GUI 模式）原生秒崩 0xc0000005（WER 实证）；run-as-node 模式又正常；C:/D: 卷正常。→ 运行副本一律放 C:/D:，用 `dev-sync.ps1` 同步＋启动 |
+| **E: 卷禁跑真 Electron** | E: 卷上执行 electron.exe（GUI 模式）原生秒崩 0xc0000005（WER 实证于 2026-12-04 DSH 会话；VSCode 里经 launch.json 跑仓库根副本已实证可用）；run-as-node 模式又正常；C:/D: 卷正常。→ dev-sync 运行副本一律放 C:/D:，用 `dev-sync.ps1` 同步＋启动 |
 | **DSH 会话 ELECTRON_RUN_AS_NODE=1** | DSH（Electron 应用）给子 shell 注入此变量，electron.exe 退化成纯 Node → require('electron') 拿到 npm 包的路径字符串。启动前必须 `Remove-Item Env:\ELECTRON_RUN_AS_NODE` |
 | **pnpm 顶层是 junction** | `node_modules\electron`、`better-sqlite3` 都是 junction；Copy-Item 复制链接会产出残缺副本 → 用 `(Get-Item $link).Target` / `Resolve-Path` 解析到 .pnpm 真实路径再复制 |
 | **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |

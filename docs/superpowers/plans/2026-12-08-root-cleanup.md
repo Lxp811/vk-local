@@ -98,7 +98,7 @@ git status --porcelain
 git check-ignore bootlog.txt electron-dist && ls bootlog.txt && ls electron-dist/electron.exe
 ```
 
-Expected: porcelain 输出只含 `.gitignore` 修改、4 个 `D` 删除、无任何 `??` 条目；check-ignore 输出两个路径；bootlog.txt 与 electron.exe 磁盘仍存在
+Expected: porcelain 输出只含 `.gitignore` 修改、4 个 `D` 删除，唯一 `??` 条目为 `.vscode/`（由 Task 3 收编）；check-ignore 输出两个路径；bootlog.txt 与 electron.exe 磁盘仍存在
 
 - [ ] **Step 5: 提交**
 
