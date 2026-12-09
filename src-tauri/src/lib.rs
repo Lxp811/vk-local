@@ -1,6 +1,7 @@
 // vk-local Tauri 版入口。模块按迁移计划逐个接入：
 // config / api / outbox / flush / schedule（Task 2–6）。
 
+pub mod api;
 pub mod config;
 pub mod outbox;
 
