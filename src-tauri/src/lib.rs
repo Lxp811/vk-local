@@ -1,13 +1,457 @@
-// vk-local Tauri 版入口。模块按迁移计划逐个接入：
-// config / api / outbox / flush / schedule（Task 2–6）。
+// vk-local Tauri 版壳层（平移自 main.cjs）：托盘、全局热键、快录/设置窗口、
+// 单实例、四条 IPC 命令、补投调度（退避）、%APPDATA% 数据迁移。
+// 业务模块：config / api / outbox / flush / schedule。
 
 pub mod api;
 pub mod config;
 pub mod flush;
 pub mod outbox;
+pub mod schedule;
+
+use api::{ReqwestTransport, TaskCreator, VikunjaApi};
+use config::Config;
+use outbox::Outbox;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+const HOTKEY_LABEL: &str = "Alt+Shift+V";
+
+// ---------- 状态 ----------
+
+pub struct App {
+    outbox: Option<Arc<Outbox>>,
+    api: Option<Arc<VikunjaApi<ReqwestTransport>>>,
+    config: Option<Config>,
+    project_id: Option<i64>,
+    failure_streak: u32,
+    hotkey_ok: bool,
+    flushing: AtomicBool,
+    trigger_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            outbox: None,
+            api: None,
+            config: None,
+            project_id: None,
+            failure_streak: 0,
+            hotkey_ok: false,
+            flushing: AtomicBool::new(false),
+            trigger_tx: None,
+        }
+    }
+}
+
+type SharedApp = Mutex<App>;
+
+// Arc 转发，让 flush_once 能吃 Arc 包着的 api（命令里从锁内克隆出来再 await）
+impl<V: TaskCreator + ?Sized> TaskCreator for Arc<V> {
+    fn create_task(
+        &self,
+        project_id: i64,
+        title: &str,
+    ) -> impl std::future::Future<Output = Result<i64, api::ApiError>> + Send {
+        V::create_task(self.as_ref(), project_id, title)
+    }
+}
+
+// ---------- IPC 返回形状（与 main.cjs 逐字段一致，JS 只换桥不改逻辑） ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureResult {
+    mode: String, // "empty" | "queued" | "sent" | "error"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigView {
+    base_url: String,
+    default_project_title: String,
+    has_token: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+// ---------- 工具 ----------
+
+fn boot_log(data_dir: &std::path::Path, msg: &str) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let line = format!(
+        "{} {}\n",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        msg
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("bootlog.txt"))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+// 首启数据迁移：%APPDATA%\vk-local → %APPDATA%\com.vk.local（绝不丢已入队任务）
+fn migrate_legacy(data_dir: &std::path::Path) {
+    if data_dir.join("config.json").exists() {
+        return; // 新目录已初始化
+    }
+    let Some(old_dir) = data_dir.parent().map(|p| p.join("vk-local")) else {
+        return;
+    };
+    if !old_dir.exists() {
+        return;
+    }
+    for name in ["config.json", "outbox.db", "outbox.db-wal", "outbox.db-shm"] {
+        let src = old_dir.join(name);
+        if src.exists() {
+            let _ = std::fs::copy(&src, data_dir.join(name));
+        }
+    }
+    boot_log(data_dir, "legacy data migrated from %APPDATA%\\vk-local");
+}
+
+fn rebuild_tray(app: &AppHandle) {
+    // manage 的是 Arc<SharedApp>（类型即键），这里必须查同一个类型
+    let state = app.state::<Arc<SharedApp>>();
+    let st = state.lock().unwrap();
+    let Some(tray) = app.tray_by_id("main") else { return };
+    let c = st
+        .outbox
+        .as_ref()
+        .map(|o| o.counts())
+        .unwrap_or(outbox::Counts { queue: 0, sent: 0, failed: 0 });
+    let pending_text = if c.failed > 0 {
+        format!("待同步: {}（失败 {}）", c.queue, c.failed)
+    } else {
+        format!("待同步: {}", c.queue)
+    };
+    let toggle_label = if st.hotkey_ok {
+        format!("快速记录 ({HOTKEY_LABEL})")
+    } else {
+        format!("快速记录（快捷键 {HOTKEY_LABEL} 被占用，点这里）")
+    };
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let toggle = MenuItem::with_id(app, "toggle", &toggle_label, true, None::<&str>).unwrap();
+    let pending = MenuItem::with_id(app, "pending", &pending_text, false, None::<&str>).unwrap();
+    let settings = MenuItem::with_id(app, "settings", "设置…", true, None::<&str>).unwrap();
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>).unwrap();
+    let menu = Menu::with_items(
+        app,
+        &[&toggle, &pending, &PredefinedMenuItem::separator(app).unwrap(), &settings, &PredefinedMenuItem::separator(app).unwrap(), &quit],
+    )
+    .unwrap();
+    let _ = tray.set_menu(Some(menu));
+    let _ = tray.set_tooltip(Some(format!("vk-local — {pending_text}")));
+}
+
+fn toggle_quickadd(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("quickadd") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+        } else {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+}
+
+fn show_settings(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+// ---------- 补投（平移 main.cjs tryFlush） ----------
+
+async fn try_flush(app: AppHandle, shared: Arc<SharedApp>) {
+    // flushing 标志：并发进入直接跳过（平移 main.cjs 的 flushing 布尔）
+    if shared
+        .lock()
+        .unwrap()
+        .flushing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let result = try_flush_inner(&app, &shared).await;
+    shared.lock().unwrap().flushing.store(false, Ordering::SeqCst);
+    let _ = result;
+}
+
+async fn try_flush_inner(app: &AppHandle, shared: &Arc<SharedApp>) {
+    let (outbox_arc, api_arc, default_title) = {
+        let st = shared.lock().unwrap();
+        match (&st.outbox, &st.api, &st.config) {
+            (Some(o), Some(a), Some(c)) if c.token.is_some() => {
+                if o.counts().queue == 0 {
+                    return;
+                }
+                (o.clone(), a.clone(), c.default_project_title.clone())
+            }
+            _ => return,
+        }
+    };
+    // 解析默认项目（若未知）；失败计 streak、不外抛
+    if shared.lock().unwrap().project_id.is_none() {
+        match api_arc.resolve_default_project(&default_title).await {
+            Ok(id) => shared.lock().unwrap().project_id = Some(id),
+            Err(e) => {
+                shared.lock().unwrap().failure_streak += 1;
+                eprintln!("[vk-local] flush: {}", e);
+                rebuild_tray(app);
+                return;
+            }
+        }
+    }
+    let project_id = shared.lock().unwrap().project_id.expect("resolved above");
+    let r = flush::flush_once(outbox_arc.as_ref(), api_arc.as_ref(), project_id).await;
+    {
+        let mut st = shared.lock().unwrap();
+        if r.failed > 0 {
+            st.failure_streak += 1;
+        } else {
+            st.failure_streak = 0;
+        }
+    }
+    rebuild_tray(app);
+}
+
+// 调度任务：退避睡眠或被立即触发 → try_flush（平移 main.cjs 的 scheduleFlush/tryFlush 组合）
+async fn scheduler(app: AppHandle, shared: Arc<SharedApp>, mut rx: tokio::sync::mpsc::UnboundedReceiver<()>) {
+    loop {
+        let (streak, has_queue) = {
+            let st = shared.lock().unwrap();
+            let has_queue = st.outbox.as_ref().map(|o| o.counts().queue > 0).unwrap_or(false);
+            (st.failure_streak, has_queue)
+        };
+        let delay = schedule::next_delay_ms(streak, has_queue);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+            _ = rx.recv() => {}
+        }
+        try_flush(app.clone(), shared.clone()).await;
+    }
+}
+
+// ---------- IPC 命令（返回形状见 Global Constraints） ----------
+
+#[tauri::command]
+async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, title: String) -> Result<CaptureResult, String> {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Ok(CaptureResult { mode: "empty".into(), task_id: None, queue: None, error: None });
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    boot_log(&data_dir, &format!("quick-add: {}", &title.chars().take(30).collect::<String>()));
+
+    // 锁内只做同步工作：入队 + 克隆 Arc，await 在锁外（平移 main.cjs quick-add handler）
+    let (ob, api, project_id, id, queue_after) = {
+        let mut st = shared.lock().unwrap();
+        let Some(ob) = st.outbox.as_ref() else {
+            return Ok(CaptureResult { mode: "error".into(), task_id: None, queue: None, error: Some("outbox 未初始化".into()) });
+        };
+        let id = ob.enqueue(&title);
+        let queue = ob.counts().queue;
+        (ob.clone(), st.api.clone(), st.project_id, id, queue)
+    };
+
+    let mut result = match (api, project_id) {
+        (Some(api), Some(pid)) => match api.create_task(pid, &title).await {
+            Ok(task_id) => {
+                ob.mark_sent(id);
+                CaptureResult { mode: "sent".into(), task_id: Some(task_id), queue: None, error: None }
+            }
+            Err(e) => {
+                ob.mark_failed(id, &e.message);
+                CaptureResult { mode: "queued".into(), task_id: None, queue: Some(ob.counts().queue), error: Some(e.message) }
+            }
+        },
+        _ => CaptureResult { mode: "queued".into(), task_id: None, queue: Some(queue_after), error: None },
+    };
+    if result.mode == "queued" {
+        result.queue = Some(ob.counts().queue); // 以最终状态为准（直投失败已 markFailed）
+    }
+    rebuild_tray(&app);
+    if project_id.is_none() {
+        // 无 projectId → 触发补投（平移 main.cjs：if (!projectId) tryFlush()）
+        let (h, s) = (app.clone(), shared.inner().clone());
+        tauri::async_runtime::spawn(async move { try_flush(h, s).await });
+    }
+    boot_log(&data_dir, &format!("quick-add done: {}", result.mode));
+    Ok(result)
+}
+
+#[tauri::command]
+fn get_config(shared: tauri::State<'_, Arc<SharedApp>>) -> ConfigView {
+    let st = shared.lock().unwrap();
+    let c = st.config.clone().unwrap_or_default();
+    ConfigView {
+        base_url: c.base_url,
+        default_project_title: c.default_project_title,
+        has_token: c.token.is_some(),
+    }
+}
+
+#[tauri::command]
+fn counts(shared: tauri::State<'_, Arc<SharedApp>>) -> outbox::Counts {
+    shared
+        .lock()
+        .unwrap()
+        .outbox
+        .as_ref()
+        .map(|o| o.counts())
+        .unwrap_or(outbox::Counts { queue: 0, sent: 0, failed: 0 })
+}
+
+#[tauri::command]
+async fn save_config(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, patch: serde_json::Map<String, serde_json::Value>) -> Result<SaveResult, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let pairs: Vec<(String, serde_json::Value)> = patch.into_iter().collect();
+    let merged = config::save(&data_dir, &pairs);
+    let (api, _has_token, default_title) = {
+        let mut st = shared.lock().unwrap();
+        st.config = Some(merged.clone());
+        st.project_id = None;
+        st.failure_streak = 0;
+        let has_token = merged.token.is_some();
+        let api = has_token.then(|| {
+            Arc::new(VikunjaApi::new(&merged.base_url, merged.token.as_ref().unwrap(), ReqwestTransport::new()))
+        });
+        st.api = api.clone();
+        (api, has_token, merged.default_project_title.clone())
+    };
+    match api {
+        None => Ok(SaveResult { ok: false, project_id: None, error: Some("未设置令牌".into()) }),
+        Some(api) => match api.resolve_default_project(&default_title).await {
+            Ok(pid) => {
+                shared.lock().unwrap().project_id = Some(pid);
+                if let Some(tx) = shared.lock().unwrap().trigger_tx.clone() {
+                    let _ = tx.send(());
+                }
+                rebuild_tray(&app);
+                Ok(SaveResult { ok: true, project_id: Some(pid), error: None })
+            }
+            Err(e) => {
+                rebuild_tray(&app);
+                Ok(SaveResult { ok: false, project_id: None, error: Some(e.to_string()) })
+            }
+        },
+    }
+}
+
+// ---------- 入口 ----------
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            toggle_quickadd(app);
+        }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    use tauri_plugin_global_shortcut::ShortcutState;
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_quickadd(app);
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![quick_add, get_config, save_config, counts])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let data_dir = handle.path().app_data_dir()?;
+            boot_log(&data_dir, "M2: setup");
+            migrate_legacy(&data_dir);
+            let cfg = config::load(&data_dir);
+            boot_log(&data_dir, "M3: config loaded");
+
+            let mut st = App::default();
+            st.config = cfg.clone();
+            if let Some(c) = &cfg {
+                if c.token.is_some() {
+                    let db_name = c.outbox_db.clone().unwrap_or_else(|| "outbox.db".into());
+                    st.outbox = Some(Arc::new(Outbox::open(&data_dir.join(db_name)).map_err(|e| format!("{e}"))?));
+                    st.api = Some(Arc::new(VikunjaApi::new(&c.base_url, c.token.as_ref().unwrap(), ReqwestTransport::new())));
+                }
+            }
+
+            // 托盘：始终创建（图标用应用默认图标；资源打包 assets/ 留 parity 清单核对）
+            use tauri::tray::TrayIconBuilder;
+            let icon = handle.default_window_icon().expect("default icon").clone();
+            TrayIconBuilder::with_id("main")
+                .icon(icon)
+                .tooltip("vk-local")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "toggle" => toggle_quickadd(app),
+                    "settings" => show_settings(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event {
+                        toggle_quickadd(tray.app_handle());
+                    }
+                })
+                .build(&handle)?;
+
+            let shared = Arc::new(SharedApp::new(st));
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            shared.lock().unwrap().trigger_tx = Some(tx);
+            handle.manage(shared.clone());
+
+            let has_api = shared.lock().unwrap().api.is_some();
+            if has_api {
+                // 热键：注册失败降级（菜单标签提示），不崩溃（spike panic 的教训）
+                let registered = handle
+                    .global_shortcut()
+                    .register("alt+shift+v")
+                    .is_ok();
+                shared.lock().unwrap().hotkey_ok = registered;
+                if !registered {
+                    eprintln!("[vk-local] hotkey {HOTKEY_LABEL} 被占用，可从托盘菜单打开快速记录");
+                }
+                rebuild_tray(&handle);
+                boot_log(&data_dir, "M4: outbox+api ready, hotkey registered");
+                tauri::async_runtime::spawn(scheduler(handle.clone(), shared.clone(), rx));
+                tauri::async_runtime::spawn(try_flush(handle, shared));
+            } else {
+                rebuild_tray(&handle);
+                boot_log(&data_dir, "M4: no token → open settings");
+                show_settings(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 只有快录窗失焦自动隐藏（平移 main.cjs：settings 窗不隐藏）
+            if window.label() == "quickadd" {
+                if let tauri::WindowEvent::Focused(false) = event {
+                    let _ = window.hide();
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
