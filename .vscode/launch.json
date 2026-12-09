@@ -2,41 +2,15 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "app-debug",
+      "name": "dev (tauri)",
       "type": "node",
       "request": "launch",
       "cwd": "${workspaceFolder}",
-      "runtimeExecutable": "${workspaceFolder}\\node_modules\\.bin\\electron.CMD",
-      "args": ["--no-sandbox", "."],
-      "outputCapture": "std"
-    },
-    {
-      "name": "app-attach-9229",
-      "type": "node",
-      "request": "attach",
-      "port": 9229,
-      "skipFiles": ["<node_internals>/**"]
-    },
-    {
-      "name": "test-outbox",
-      "type": "node",
-      "request": "launch",
-      "program": "${workspaceFolder}\\test\\outbox.test.mjs",
-      "cwd": "${workspaceFolder}"
-    },
-    {
-      "name": "test-collect",
-      "type": "node",
-      "request": "launch",
-      "program": "${workspaceFolder}\\test\\collect.test.mjs",
-      "cwd": "${workspaceFolder}"
-    },
-    {
-      "name": "test-flush",
-      "type": "node",
-      "request": "launch",
-      "program": "${workspaceFolder}\\test\\flush.test.mjs",
-      "cwd": "${workspaceFolder}"
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": ["tauri", "dev"],
+      "outputCapture": "std",
+      "serverReadyAction": { "pattern": "not-used", "action": "none" },
+      "windows": { "options": { "env": { "PATH": "${env:USERPROFILE}\\.cargo\\bin;${env:PATH}" } } }
     },
     {
       "name": "test-api",
@@ -46,10 +20,10 @@
       "cwd": "${workspaceFolder}"
     },
     {
-      "name": "test-config",
+      "name": "test-collect",
       "type": "node",
       "request": "launch",
-      "program": "${workspaceFolder}\\test\\config.test.mjs",
+      "program": "${workspaceFolder}\\test\\collect.test.mjs",
       "cwd": "${workspaceFolder}"
     }
   ]

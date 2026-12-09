@@ -37,7 +37,7 @@
 | API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/vk-local/config.json`，**不入 git** |
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
 | 项目位置 | 2026-12-09 迁至 `E:\001_program_code\000_personal\002_Vikunja`（robocopy 复制，git 历史完整，无空格路径）。**迁出原因**：旧树 `E:\001_program_code\258_Ai_work` 带可继承低完整性标签（见坑账），本项目从此树普通权限启动会静默秒退；新树经实测无标签、普通权限写 %APPDATA% 正常。**旧项目目录与 C 盘 dev-sync 残留（%LOCALAPPDATA%\vk-local-run）已于同日删除**（删前核验：git 干净、HEAD 为新树祖先、零未迁移文件）；旧树根及其标签未动（该树非本项目管辖，DSH 已于 2026-12-09 退出本项目）。迁移后需 `pnpm install --ignore-scripts` 补完安装（junction 重建＋.bin shims；直接 pnpm install 会被 better-sqlite3 gyp 失败中断，见坑账） |
-| VSCode 调试 | `app-debug`（.vscode/launch.json）走 Electron 官方配方 `node_modules\.bin\electron.CMD`（依赖 pnpm 的 .bin shims，缺失时见坑账 gyp 行）。pnpm 包 dist 缺失时用 `node "node_modules\.pnpm\electron@45.6.1\node_modules\electron\install.js"` 重建（**静默成功，只在出错时打印**；下载失败设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`，本机缓存已有 45.6.1 的 zip）。**dev-sync.ps1 与仓库根 electron-dist/ 已于 2026-12-09 退役删除**（标签根因消除后不再需要 C/D 盘运行副本；脚本 git 历史可找回） |
+| 开发/调试（Tauri 版） | `pnpm dev`（= tauri dev，需 cargo 在 PATH）；debug exe 直跑：`src-tauri\target\debug\vk-local.exe`。前端资源在编译期嵌入（`ui/` 改动要重新 `cargo build` 才生效）。launch.json 仅存 node 测试入口＋tauri dev 运行项（Electron 的 app-debug 配方随 Electron 退役）。**改 Rust 代码先杀 vk-local 进程再 build**（exe 被占用 → os error 5）。旧 Electron 排障知识（electron.CMD/.bin shims/install.js/ELECTRON_MIRROR）见 git 历史与坑账 |
 | Rust 工具链（2026-12-09 装） | rustup 装在 `%USERPROFILE%\.cargo`（rustc/cargo 1.100.1，stable-msvc）；rustup 与 crates 均走镜像（rustup 时设 `RUSTUP_DIST_SERVER=https://rsproxy.cn`，`~/.cargo/config.toml` 里 crates.io 换 rsproxy-sparse）。**VS 18 Enterprise 的 MSVC rustc 认得**（vswhere 带 `VC.Tools` 过滤可查；node-gyp 认不出是它自己老）。crates.io API 国内不通，查版本用 rsproxy sparse 索引 `https://rsproxy.cn/index/<前2>/<次2>/<crate名>` |
 | spike-tauri/ | ADR-0001 的 Tauri 验证骨架（gitignore 不入库），包含 rusqlite 探针＋托盘/热键/失焦隐藏全套。**运行时独占 `Alt+Shift+V`**，与 vk-local 不能并跑；M3/M5 主观测试完托盘菜单退出即可 |
 | 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
@@ -61,6 +61,7 @@
 | **pnpm 顶层是 junction** | `node_modules\electron`、`better-sqlite3` 都是 junction；Copy-Item 复制链接会产出残缺副本 → 用 `(Get-Item $link).Target` / `Resolve-Path` 解析到 .pnpm 真实路径再复制。junction 存**绝对路径**，整个 node_modules 不能跨位置复制——换目录后跑 `pnpm install` 重 link |
 | **pnpm install 报 better-sqlite3 gyp 失败 = 脚本无害，但会中断安装** | postinstall 的 node-gyp 编译在本机必失败（无 Visual Studio），但 v13 的 npm 包自带全平台 prebuilds（`prebuilds/win32-x64.node` 等 8 个随包分发），运行时 node-gyp-build 直接加载。**别把脚本报错当安装成功**：脚本失败使 pnpm install 非零退出，`.bin`（electron.CMD 等 shims）与 `.modules.yaml` 不生成 → F5（runtimeExecutable 指向 electron.CMD）和 `pnpm start` 全挂（2026-12-09 迁移后实证）。对策：`pnpm install --ignore-scripts` 补完安装（prebuilds 已随包、electron dist 已在 .pnpm 内，脚本本来无必要）。验收 = 测试套件绿 ＋ `node_modules\.bin\electron.CMD` 存在 ＋ 应用实启（bootlog 新增 whenReady→initOutbox） |
 | **Tauri CLI 打包 NSIS：github 下载必超时** | `tauri build` 首次要下 `nsis-3.13.zip`（binary-releases）与 nsis_tauri_utils.zip，前者国内直连死超时。对策：① zip 经 `https://gh-proxy.com/https://github.com/...` 前缀代理取回（ghfast.top 反而不通）；② 解压到任意目录，**设环境变量 `NSIS_PATH` 指向含顶层 `makensis.exe` 的目录**（如 `%LOCALAPPDATA%\tauri\NSIS\nsis-3.13`），CLI 即跳过内建下载（`%LOCALAPPDATA%\tauri\NSIS\` 下预铺文件无效——CLI 只认 NSIS_PATH，这是从 cli 的 .node 二进制扫字面量验证的）。nsis_tauri_utils.zip 实测可直连。查 Tauri CLI 行为可扫 `cli.win32-x64-msvc.node` 二进制字符串（比猜源码路径快） |
+| **全局热键独占（迁移过渡期）** | `Alt+Shift+V` 是 Windows 全局独占热键：旧 Electron 版与 Tauri 版**不能同时运行**，后启动者 register 失败（Tauri 版降级为菜单入口不崩溃；spike 曾直接 panic）。切换开发/日常实例前先退出另一个。合成 keybd_event 热键实测**不触发** RegisterHotKey 注册的快捷键，自动化测试别走这条路 |
 | **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |
 | **package.json 的 name 决定 userData** | name 错了配置和数据库就到别的目录去了（name="p" 时配置在 %APPDATA%\p）。必须为 `vk-local` |
 | **首运行 userData 目录不存在** | better-sqlite3 开库前必须 `fs.mkdirSync(userData, {recursive:true})` |
@@ -70,10 +71,10 @@
 
 ## 打包与安装
 
-- `pnpm dist` → `release\vk-local Setup x.x.x.exe`（NSIS，可选安装目录，桌面＋开始菜单快捷方式）
+- `pnpm dist`（= `tauri build`）→ `src-tauri\target\release\bundle\nsis\vk-local_x.x.x_x64-setup.exe`（NSIS，约 2–3 MiB）
+- 打包前提：设 `NSIS_PATH` 指向含顶层 makensis.exe 的目录（见坑账 Tauri NSIS 行）；cargo 在 PATH
 - **推荐安装位置**：`D:\001_program_exe\vk-local`（安装时可自选目录）
-- 打包配置：`electron-builder.yml`（files 含 main.cjs——注意不是 main.js；nsis 段 allowToChangeInstallationDirectory）
-- 打包如遇下载失败，设环境变量：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`、`ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/`
+- 2026-12-09 起 Electron 打包链（electron-builder.yml / ELECTRON_MIRROR / ELECTRON_BUILDER_BINARIES_MIRROR）随 Electron 退役作废，git 历史可查
 
 ## 可复用代码
 
