@@ -4,6 +4,7 @@
   "description": "vk-local 窗口默认能力",
   "windows": ["quickadd", "settings"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-hide"
   ]
 }

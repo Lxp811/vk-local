@@ -12,6 +12,7 @@
       {
         "label": "quickadd",
         "title": "vk-local 快速记录",
+        "url": "quick-add.html",
         "width": 380,
         "height": 160,
         "visible": false,
@@ -23,6 +24,7 @@
       {
         "label": "settings",
         "title": "vk-local 设置",
+        "url": "settings.html",
         "width": 480,
         "height": 340,
         "visible": false,
