@@ -17,7 +17,7 @@
 
 | 决策 | 内容 |
 |---|---|
-| 技术栈 | Electron + better-sqlite3（JS/Node 生态） |
+| 技术栈 | Electron + better-sqlite3（M0 已交付）。**M1 开工前按 [ADR-0001](docs/adr/0001-tech-stack-electron-vs-tauri.md) spike 复查轻量壳（首选 Tauri v2），spike 数据定案后更新本行**。触发：M1「能看」提前，UI 投入前先定栈 |
 | M0 范围 | 只做「记」：托盘/快捷键/录入窗/outbox 补投；不做离线查看（M1）、不做离线编辑（M2） |
 | 真相源 | **NAS Vikunja 是唯一权威**，本地 outbox 只是待发队列，绝不变成第二真相源 |
 | 默认项目 | 录入目标固定 `Inbox/Ideas`（与 pm CLI、QQ 秘书同一约定） |
