@@ -17,7 +17,7 @@
 
 | 决策 | 内容 |
 |---|---|
-| 技术栈 | Electron + better-sqlite3（M0 已交付）。[ADR-0001](docs/adr/0001-tech-stack-electron-vs-tauri.md) spike 已完成（2026-12-09）：客观数据大幅利好 Tauri（安装包 2.17MiB vs 124MB、冷启动 ≤1.1s、专用内存 37MB），**待用户 M3/M5 主观测试后定案**，届时更新本行。期间 M1 渲染层可先行（HTML/JS 平移无损） |
+| 技术栈 | **迁移定案（2026-12-09，[ADR-0001](docs/adr/0001-tech-stack-electron-vs-tauri.md) Accepted）**：Electron → Tauri v2 + rusqlite。spike 全门槛过线（专用内存 37 vs 97MB、安装包 2.17MiB vs 124MB、冷启动 ≤1.1s，用户确认手感）。迁移进行中：壳层重写（托盘/热键/窗口/SQLite→rusqlite 命令）、界面平移（contextBridge→invoke）、JS 逻辑按耦合度逐模块定去留。Electron 坑账行保留作历史参考 |
 | M0 范围 | 只做「记」：托盘/快捷键/录入窗/outbox 补投；不做离线查看（M1）、不做离线编辑（M2） |
 | 真相源 | **NAS Vikunja 是唯一权威**，本地 outbox 只是待发队列，绝不变成第二真相源 |
 | 默认项目 | 录入目标固定 `Inbox/Ideas`（与 pm CLI、QQ 秘书同一约定） |
