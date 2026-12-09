@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod config;
+pub mod flush;
 pub mod outbox;
 
 pub fn run() {

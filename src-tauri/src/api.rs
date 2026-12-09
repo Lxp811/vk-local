@@ -131,6 +131,22 @@ impl Default for ReqwestTransport {
     }
 }
 
+// 补投循环对 api 的最小依赖面（Task 5 引入；stub 测试也实现它）
+pub trait TaskCreator {
+    fn create_task(
+        &self,
+        project_id: i64,
+        title: &str,
+    ) -> impl std::future::Future<Output = Result<i64, ApiError>> + Send;
+}
+
+impl<T: Transport> TaskCreator for VikunjaApi<T> {
+    async fn create_task(&self, project_id: i64, title: &str) -> Result<i64, ApiError> {
+        // 显式调用固有方法，避免与 trait 同名方法歧义
+        VikunjaApi::create_task(self, project_id, title).await
+    }
+}
+
 impl Transport for ReqwestTransport {
     async fn send(
         &self,
