@@ -7,13 +7,16 @@
         "better-sqlite3": "^13.2.0"
     },
     "devDependencies": {
+        "@tauri-apps/cli": "^2.13.0",
         "electron": "^45.6.1",
         "electron-builder": "^26.18.0"
     },
     "main": "main.cjs",
     "scripts": {
         "start": "electron .",
-        "dist": "electron-builder --win"
+        "dev": "tauri dev",
+        "dist": "tauri build",
+        "dist:electron": "electron-builder --win"
     },
     "pnpm": {
         "onlyBuiltDependencies": [

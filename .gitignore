@@ -5,3 +5,8 @@ electron-dist/
 .env
 /*.log
 /*.txt
+
+spike-tauri/
+
+src-tauri/target/
+src-tauri/gen/schemas/
