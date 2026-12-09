@@ -8,7 +8,7 @@
 **支持本地模式的 Vikunja 客户端**（Windows 优先）。解决：公司与家之间 Tailscale 走德国中继
 （实测 340ms+、直连未建立），公司里连家里的 NAS Vikunja 很难用——但「记任务」必须不受网络影响。
 
-- **M0（当前阶段）**：托盘＋全局快捷键（默认 `Alt+Shift+V`）秒记 → 在线直投 NAS，断网进本地
+- **M0（已交付，2026-12-09）**：托盘＋全局快捷键（默认 `Alt+Shift+V`）秒记 → 在线直投 NAS，断网进本地
   SQLite 收件箱（outbox），60s 轮询自动补投。设计文档：`docs/superpowers/specs/2026-12-04-vk-local-m0-design.md`
 - **M1（后续）**：本地只读镜像，离线能看
 - **M2（远期）**：双向同步，完整 local-first（同步引擎按 `updated` 逐字段合并）
@@ -36,8 +36,8 @@
 | CORS | 已实测放行桌面应用来源 `http://127.0.0.1:45735`（v2.8 默认即含） |
 | API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/vk-local/config.json`，**不入 git** |
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
-| 项目位置 | 2026-12-09 迁至 `E:\001_program_code\000_personal\002_Vikunja`（robocopy 复制，git 历史完整，无空格路径）。**迁出原因**：旧树 `E:\001_program_code\258_Ai_work` 带可继承低完整性标签（见坑账），本项目从此树普通权限启动会静默秒退；新树经实测无标签、普通权限写 %APPDATA% 正常。旧树标签保留供 DSH 使用，**勿重置**。迁移后需 `pnpm install` 重建 node_modules（junction 目标随路径变化，不能整目录复制），再跑一次 electron 的 `install.js` 恢复 dist（缓存命中，秒级） |
-| electron-dist/ | 仓库根的 electron 运行副本（v45.6.1），dev-sync.ps1 的首选复制源；勿删，.gitignore 已忽略不入库。VSCode 调试 `app-debug`（.vscode/launch.json）走 Electron 官方配方 `node_modules\.bin\electron.CMD`；pnpm 包的 dist 于 2026-12-08 用 `node "node_modules\.pnpm\electron@45.6.1\node_modules\electron\install.js"` 重建（**静默成功，只在出错时打印**；下载失败时设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`，本机缓存里已有 45.6.1 的 zip） |
+| 项目位置 | 2026-12-09 迁至 `E:\001_program_code\000_personal\002_Vikunja`（robocopy 复制，git 历史完整，无空格路径）。**迁出原因**：旧树 `E:\001_program_code\258_Ai_work` 带可继承低完整性标签（见坑账），本项目从此树普通权限启动会静默秒退；新树经实测无标签、普通权限写 %APPDATA% 正常。**旧项目目录与 C 盘 dev-sync 残留（%LOCALAPPDATA%\vk-local-run）已于同日删除**（删前核验：git 干净、HEAD 为新树祖先、零未迁移文件）；旧树根及其标签未动（该树非本项目管辖，DSH 已于 2026-12-09 退出本项目）。迁移后需 `pnpm install --ignore-scripts` 补完安装（junction 重建＋.bin shims；直接 pnpm install 会被 better-sqlite3 gyp 失败中断，见坑账） |
+| VSCode 调试 | `app-debug`（.vscode/launch.json）走 Electron 官方配方 `node_modules\.bin\electron.CMD`（依赖 pnpm 的 .bin shims，缺失时见坑账 gyp 行）。pnpm 包 dist 缺失时用 `node "node_modules\.pnpm\electron@45.6.1\node_modules\electron\install.js"` 重建（**静默成功，只在出错时打印**；下载失败设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`，本机缓存已有 45.6.1 的 zip）。**dev-sync.ps1 与仓库根 electron-dist/ 已于 2026-12-09 退役删除**（标签根因消除后不再需要 C/D 盘运行副本；脚本 git 历史可找回） |
 | 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
@@ -54,14 +54,12 @@
 
 | 坑 | 事实与对策 |
 |---|---|
-| **E: 卷禁跑真 Electron（2026-12-08 更正：真因是低完整性标签，见下行）** | E: 卷上执行 electron.exe（GUI 模式）原生秒崩 0xc0000005（WER 实证于 2026-12-04 DSH 会话；VSCode 里经 launch.json 跑仓库根副本已实证可用）；run-as-node 模式又正常；C:/D: 卷正常。→ dev-sync 运行副本一律放 C:/D:，用 `dev-sync.ps1` 同步＋启动 |
-| **真因：工作区带低完整性标签（2026-12-08 因果验证）** | 不是 E: 卷的问题：`E:\001_program_code\258_Ai_work` 带可继承的**低完整性标签**（`icacls` 可见 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`；来源未证实，推测是某代理沙箱 pin 可写目录时打的，同处还有一条 `S-1-4-…` 写权限 ACE），其下所有 exe 都继承。**普通权限启动带低完整性标签的 exe → 进程被降为 Low 完整性 → 写不了 %APPDATA% 等中完整性位置**（EPERM / 拒绝访问 0x5）→ `requestSingleInstanceLock()` 建 lockfile 失败 → `app.quit()` → **退出码 0、零输出、bootlog 不新增**。管理员启动的进程未见降级（15:53 管理员 VS Code 下同一份 exe 正常写入 userData）；同一份 exe 复制到 C:/D:（无标签）后普通权限也正常——这才是"dev-sync 运行副本放 C:/D:"有效的原因，12-04 记的 0xc0000005 秒崩多半同源。验证：给 C: 副本打 Low 标签即复现，改回 Medium 即恢复。**已用实验排除：Defender（CFA 关、无 ASR、MPLog 无记录）、深信服、联想/微软电脑管家——别再往安全软件方向查。** → 对策（均未实施，待定）：① 调试用管理员 VS Code（已实证）；② 运行副本放 C:/D:（VSCode 可用 `ELECTRON_OVERRIDE_DIST_PATH` 指过去）；③ `icacls "E:\001_program_code\258_Ai_work" /setintegritylevel (OI)(CI)M` 重设标签（若沙箱依赖该标签写工作区，需重新 pin）。**2026-12-09 已按①→迁移落地**：项目迁至 `E:\001_program_code\000_personal\002_Vikunja`（无标签树，普通权限实证可写 %APPDATA%），旧树标签未动（DSH 继续使用） |
-| **DSH 会话 ELECTRON_RUN_AS_NODE=1** | DSH（Electron 应用）给子 shell 注入此变量，electron.exe 退化成纯 Node → require('electron') 拿到 npm 包的路径字符串。启动前必须 `Remove-Item Env:\ELECTRON_RUN_AS_NODE` |
+| **E: 卷禁跑真 Electron（历史结论，已废弃）** | 2026-12-04 曾记录 E: 卷上 electron.exe（GUI）秒崩 0xc0000005，对策是 dev-sync 复制到 C:/D: 运行。2026-12-08 查明真因是旧树低完整性标签（见下行），与盘无关；新树无标签，E: 直接跑正常（F5 实证）。dev-sync 机制随之于 2026-12-09 退役删除 |
+| **真因：工作区带低完整性标签（2026-12-08 因果验证）** | 不是 E: 卷的问题：`E:\001_program_code\258_Ai_work` 带可继承的**低完整性标签**（`icacls` 可见 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`；来源未证实，推测是某代理沙箱 pin 可写目录时打的，同处还有一条 `S-1-4-…` 写权限 ACE），其下所有 exe 都继承。**普通权限启动带低完整性标签的 exe → 进程被降为 Low 完整性 → 写不了 %APPDATA% 等中完整性位置**（EPERM / 拒绝访问 0x5）→ `requestSingleInstanceLock()` 建 lockfile 失败 → `app.quit()` → **退出码 0、零输出、bootlog 不新增**。管理员启动的进程未见降级（15:53 管理员 VS Code 下同一份 exe 正常写入 userData）；同一份 exe 复制到 C:/D:（无标签）后普通权限也正常——这才是"dev-sync 运行副本放 C:/D:"有效的原因，12-04 记的 0xc0000005 秒崩多半同源。验证：给 C: 副本打 Low 标签即复现，改回 Medium 即恢复。**已用实验排除：Defender（CFA 关、无 ASR、MPLog 无记录）、深信服、联想/微软电脑管家——别再往安全软件方向查。** → 对策（均未实施，待定）：① 调试用管理员 VS Code（已实证）；② 运行副本放 C:/D:（VSCode 可用 `ELECTRON_OVERRIDE_DIST_PATH` 指过去）；③ `icacls "E:\001_program_code\258_Ai_work" /setintegritylevel (OI)(CI)M` 重设标签（若沙箱依赖该标签写工作区，需重新 pin）。**2026-12-09 已按①→迁移落地**：项目迁至 `E:\001_program_code\000_personal\002_Vikunja`（无标签树，普通权限实证可写 %APPDATA%），同日旧项目目录删除。DSH 已退出本项目；旧树根标签未重置（该树非本项目管辖；若整个 `258_Ai_work` 也不再经 DSH 使用，可 `icacls "E:\001_program_code\258_Ai_work" /setintegritylevel (OI)(CI)M` 重置） |
 | **pnpm 顶层是 junction** | `node_modules\electron`、`better-sqlite3` 都是 junction；Copy-Item 复制链接会产出残缺副本 → 用 `(Get-Item $link).Target` / `Resolve-Path` 解析到 .pnpm 真实路径再复制。junction 存**绝对路径**，整个 node_modules 不能跨位置复制——换目录后跑 `pnpm install` 重 link |
 | **pnpm install 报 better-sqlite3 gyp 失败 = 脚本无害，但会中断安装** | postinstall 的 node-gyp 编译在本机必失败（无 Visual Studio），但 v13 的 npm 包自带全平台 prebuilds（`prebuilds/win32-x64.node` 等 8 个随包分发），运行时 node-gyp-build 直接加载。**别把脚本报错当安装成功**：脚本失败使 pnpm install 非零退出，`.bin`（electron.CMD 等 shims）与 `.modules.yaml` 不生成 → F5（runtimeExecutable 指向 electron.CMD）和 `pnpm start` 全挂（2026-12-09 迁移后实证）。对策：`pnpm install --ignore-scripts` 补完安装（prebuilds 已随包、electron dist 已在 .pnpm 内，脚本本来无必要）。验收 = 测试套件绿 ＋ `node_modules\.bin\electron.CMD` 存在 ＋ 应用实启（bootlog 新增 whenReady→initOutbox） |
 | **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |
 | **package.json 的 name 决定 userData** | name 错了配置和数据库就到别的目录去了（name="p" 时配置在 %APPDATA%\p）。必须为 `vk-local` |
-| **沙箱写授权不稳定** | DSH 会话对工作区外目录的写入授权时好时坏（pinning），连续操作可能中途被拒 → 关键写操作拆小步重试；打包/安装类操作让用户在自己的终端执行 |
 | **首运行 userData 目录不存在** | better-sqlite3 开库前必须 `fs.mkdirSync(userData, {recursive:true})` |
 | **pwsh -File 按 ANSI 读无 BOM UTF-8** | 脚本里的中文字符串会吃掉引号炸解析器 → dev-sync.ps1 全 ASCII |
 | **VS Code 单实例：管理员启动被转交** | VS Code 已在运行时再"以管理员身份运行"，新进程只把窗口转交给已运行的实例（`%APPDATA%\Code\code.lock`）后退出，新窗口仍是普通权限，F5 的调试对象没有提权。→ 先关闭全部 VS Code 窗口再管理员启动；自查：在该窗口的集成终端跑 `whoami /groups \| findstr Mandatory`（High 才是管理员） |
