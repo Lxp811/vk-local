@@ -2,6 +2,7 @@
 // config / api / outbox / flush / schedule（Task 2–6）。
 
 pub mod config;
+pub mod outbox;
 
 pub fn run() {
     tauri::Builder::default()
