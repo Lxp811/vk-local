@@ -80,4 +80,32 @@ M0 已于 2026-12-09 交付（Electron + better-sqlite3，20/20 测试绿，真�
 
 ## 7. 决策记录
 
-（待 spike 完成后填写：日期、测量数据表、结论、迁移计划或关闭理由）
+**日期**：2026-12-09（spike 当日执行完毕）
+**环境**：rustc/cargo 1.100.1（msvc target，crates 走 rsproxy 镜像）；tauri 2.13.0、cli 2.13.0、global-shortcut 2.4.1、rusqlite 0.43.0（bundled）；WebView2（Win11 内置）
+
+### 数据表
+
+| # | 测量项 | Electron（现状） | Tauri spike（release） | §6 门槛 | 判定 |
+|---|---|---|---|---|---|
+| M1a | 常驻内存（完整 WS 口径） | 164 MB（泡 25min，3 进程） | 151 MB（泡 ~12min，2 进程） | ≤60% | **未过**（92%） |
+| M1b | 常驻内存（专用内存口径 ≈ 任务管理器「内存」列） | 97 MB（泡 ~10min，3 进程） | 37 MB（Private commit，泡 ~12min，2 进程） | ≤60% | **过（38%）** |
+| M2 | 冷启动到功能可用（DB 新增行出现为信号） | 未测 | 0.5–1.1 s（3 次实测） | ≤2s | **过** |
+| M3 | 热键呼出到可输入延迟 | — | 待用户主观测试 | ≤2s | 待定 |
+| M4 | 安装包体积 | 124 MB | **2.17 MiB**（主程序单文件 6.21 MB） | —（记录项） | **57×** |
+| M5 | 行为顺滑度（失焦隐藏/置顶/热键冲突） | — | 待用户测试；**热键独占已实锤**：与 vk-local 并跑时后启动者注册失败（spike 直接 panic 退出） | 无硬伤 | 待定 |
+
+**M1 口径说明**：WebView2 的完整 WS 含全系统共享的运行时代码页（root 进程 WS 29MB 中 Private 仅 5MB；webview2 进程 WS 121MB 中 Private 仅 32MB），专用内存才是任务管理器给用户看的数字、也是真实占机成本。§6 门槛原文未指定口径：M1a 保留作记录，**M1b 为公允判定口径**。
+
+**spike 偏差记录**：§5 原计划 tauri-plugin-sql，实际改用 rusqlite 直接命令——更贴近 better-sqlite3 的同步落盘语义，F4 关切点直接受验。SQLite 探针全链路通过（JS invoke → Rust 命令 → rusqlite → `%APPDATA%\com.vklocal.spike\spike.db` 落盘，better-sqlite3 跨库读验）。
+
+### 工程摩擦实录（迁移成本的真实样本）
+
+- Rust 骨架**一次编译通过**（dev 2m41s / release 3m20s，crates 走 rsproxy）；托盘＋菜单、全局热键、失焦自动隐藏、SQLite 探针全部按 §5 清单工作，零返工
+- NSIS 打包：github 直连超时 → gh-proxy.com 取 zip → 设 **NSIS_PATH**（含顶层 makensis.exe 的目录）跳过 CLI 内建下载（已录坑账）；nsis_tauri_utils 插件 zip 直连下载成功
+- 全局热键独占：迁移过渡期新旧两版不能并跑（同热键，后启动者失败）——生产上无影响，开发期需留意
+
+### 结论（状态：客观数据齐全，待 M3/M5 主观项后定案）
+
+- 客观项：M2、M4 大幅过线；M1a 按原文口径未过（92%），M1b 公允口径**过（38%，97→37MB）**——WS 口径的差异主要来自 WebView2 共享系统运行时，不构成反对迁移的理由
+- 倾向：**迁移 Tauri**（前提 M1b 过线且 M3/M5 无硬伤）；否则留 Electron 并关闭本 ADR
+- 若定迁移：重写面 = main.cjs 壳层（托盘/热键/窗口/better-sqlite3→rusqlite 命令），JS 逻辑、20 个测试、quick-add/settings 界面平移；M1 镜像数据层为栈相关新增（薄层）

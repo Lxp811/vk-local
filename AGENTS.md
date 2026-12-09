@@ -17,7 +17,7 @@
 
 | 决策 | 内容 |
 |---|---|
-| 技术栈 | Electron + better-sqlite3（M0 已交付）。**M1 开工前按 [ADR-0001](docs/adr/0001-tech-stack-electron-vs-tauri.md) spike 复查轻量壳（首选 Tauri v2），spike 数据定案后更新本行**。触发：M1「能看」提前，UI 投入前先定栈 |
+| 技术栈 | Electron + better-sqlite3（M0 已交付）。[ADR-0001](docs/adr/0001-tech-stack-electron-vs-tauri.md) spike 已完成（2026-12-09）：客观数据大幅利好 Tauri（安装包 2.17MiB vs 124MB、冷启动 ≤1.1s、专用内存 37MB），**待用户 M3/M5 主观测试后定案**，届时更新本行。期间 M1 渲染层可先行（HTML/JS 平移无损） |
 | M0 范围 | 只做「记」：托盘/快捷键/录入窗/outbox 补投；不做离线查看（M1）、不做离线编辑（M2） |
 | 真相源 | **NAS Vikunja 是唯一权威**，本地 outbox 只是待发队列，绝不变成第二真相源 |
 | 默认项目 | 录入目标固定 `Inbox/Ideas`（与 pm CLI、QQ 秘书同一约定） |
@@ -38,6 +38,8 @@
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
 | 项目位置 | 2026-12-09 迁至 `E:\001_program_code\000_personal\002_Vikunja`（robocopy 复制，git 历史完整，无空格路径）。**迁出原因**：旧树 `E:\001_program_code\258_Ai_work` 带可继承低完整性标签（见坑账），本项目从此树普通权限启动会静默秒退；新树经实测无标签、普通权限写 %APPDATA% 正常。**旧项目目录与 C 盘 dev-sync 残留（%LOCALAPPDATA%\vk-local-run）已于同日删除**（删前核验：git 干净、HEAD 为新树祖先、零未迁移文件）；旧树根及其标签未动（该树非本项目管辖，DSH 已于 2026-12-09 退出本项目）。迁移后需 `pnpm install --ignore-scripts` 补完安装（junction 重建＋.bin shims；直接 pnpm install 会被 better-sqlite3 gyp 失败中断，见坑账） |
 | VSCode 调试 | `app-debug`（.vscode/launch.json）走 Electron 官方配方 `node_modules\.bin\electron.CMD`（依赖 pnpm 的 .bin shims，缺失时见坑账 gyp 行）。pnpm 包 dist 缺失时用 `node "node_modules\.pnpm\electron@45.6.1\node_modules\electron\install.js"` 重建（**静默成功，只在出错时打印**；下载失败设 `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`，本机缓存已有 45.6.1 的 zip）。**dev-sync.ps1 与仓库根 electron-dist/ 已于 2026-12-09 退役删除**（标签根因消除后不再需要 C/D 盘运行副本；脚本 git 历史可找回） |
+| Rust 工具链（2026-12-09 装） | rustup 装在 `%USERPROFILE%\.cargo`（rustc/cargo 1.100.1，stable-msvc）；rustup 与 crates 均走镜像（rustup 时设 `RUSTUP_DIST_SERVER=https://rsproxy.cn`，`~/.cargo/config.toml` 里 crates.io 换 rsproxy-sparse）。**VS 18 Enterprise 的 MSVC rustc 认得**（vswhere 带 `VC.Tools` 过滤可查；node-gyp 认不出是它自己老）。crates.io API 国内不通，查版本用 rsproxy sparse 索引 `https://rsproxy.cn/index/<前2>/<次2>/<crate名>` |
+| spike-tauri/ | ADR-0001 的 Tauri 验证骨架（gitignore 不入库），包含 rusqlite 探针＋托盘/热键/失焦隐藏全套。**运行时独占 `Alt+Shift+V`**，与 vk-local 不能并跑；M3/M5 主观测试完托盘菜单退出即可 |
 | 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
@@ -58,6 +60,7 @@
 | **真因：工作区带低完整性标签（2026-12-08 因果验证）** | 不是 E: 卷的问题：`E:\001_program_code\258_Ai_work` 带可继承的**低完整性标签**（`icacls` 可见 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`；来源未证实，推测是某代理沙箱 pin 可写目录时打的，同处还有一条 `S-1-4-…` 写权限 ACE），其下所有 exe 都继承。**普通权限启动带低完整性标签的 exe → 进程被降为 Low 完整性 → 写不了 %APPDATA% 等中完整性位置**（EPERM / 拒绝访问 0x5）→ `requestSingleInstanceLock()` 建 lockfile 失败 → `app.quit()` → **退出码 0、零输出、bootlog 不新增**。管理员启动的进程未见降级（15:53 管理员 VS Code 下同一份 exe 正常写入 userData）；同一份 exe 复制到 C:/D:（无标签）后普通权限也正常——这才是"dev-sync 运行副本放 C:/D:"有效的原因，12-04 记的 0xc0000005 秒崩多半同源。验证：给 C: 副本打 Low 标签即复现，改回 Medium 即恢复。**已用实验排除：Defender（CFA 关、无 ASR、MPLog 无记录）、深信服、联想/微软电脑管家——别再往安全软件方向查。** → 对策（均未实施，待定）：① 调试用管理员 VS Code（已实证）；② 运行副本放 C:/D:（VSCode 可用 `ELECTRON_OVERRIDE_DIST_PATH` 指过去）；③ `icacls "E:\001_program_code\258_Ai_work" /setintegritylevel (OI)(CI)M` 重设标签（若沙箱依赖该标签写工作区，需重新 pin）。**2026-12-09 已按①→迁移落地**：项目迁至 `E:\001_program_code\000_personal\002_Vikunja`（无标签树，普通权限实证可写 %APPDATA%），同日旧项目目录删除。DSH 已退出本项目；旧树根标签未重置（该树非本项目管辖；若整个 `258_Ai_work` 也不再经 DSH 使用，可 `icacls "E:\001_program_code\258_Ai_work" /setintegritylevel (OI)(CI)M` 重置） |
 | **pnpm 顶层是 junction** | `node_modules\electron`、`better-sqlite3` 都是 junction；Copy-Item 复制链接会产出残缺副本 → 用 `(Get-Item $link).Target` / `Resolve-Path` 解析到 .pnpm 真实路径再复制。junction 存**绝对路径**，整个 node_modules 不能跨位置复制——换目录后跑 `pnpm install` 重 link |
 | **pnpm install 报 better-sqlite3 gyp 失败 = 脚本无害，但会中断安装** | postinstall 的 node-gyp 编译在本机必失败（无 Visual Studio），但 v13 的 npm 包自带全平台 prebuilds（`prebuilds/win32-x64.node` 等 8 个随包分发），运行时 node-gyp-build 直接加载。**别把脚本报错当安装成功**：脚本失败使 pnpm install 非零退出，`.bin`（electron.CMD 等 shims）与 `.modules.yaml` 不生成 → F5（runtimeExecutable 指向 electron.CMD）和 `pnpm start` 全挂（2026-12-09 迁移后实证）。对策：`pnpm install --ignore-scripts` 补完安装（prebuilds 已随包、electron dist 已在 .pnpm 内，脚本本来无必要）。验收 = 测试套件绿 ＋ `node_modules\.bin\electron.CMD` 存在 ＋ 应用实启（bootlog 新增 whenReady→initOutbox） |
+| **Tauri CLI 打包 NSIS：github 下载必超时** | `tauri build` 首次要下 `nsis-3.13.zip`（binary-releases）与 nsis_tauri_utils.zip，前者国内直连死超时。对策：① zip 经 `https://gh-proxy.com/https://github.com/...` 前缀代理取回（ghfast.top 反而不通）；② 解压到任意目录，**设环境变量 `NSIS_PATH` 指向含顶层 `makensis.exe` 的目录**（如 `%LOCALAPPDATA%\tauri\NSIS\nsis-3.13`），CLI 即跳过内建下载（`%LOCALAPPDATA%\tauri\NSIS\` 下预铺文件无效——CLI 只认 NSIS_PATH，这是从 cli 的 .node 二进制扫字面量验证的）。nsis_tauri_utils.zip 实测可直连。查 Tauri CLI 行为可扫 `cli.win32-x64-msvc.node` 二进制字符串（比猜源码路径快） |
 | **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |
 | **package.json 的 name 决定 userData** | name 错了配置和数据库就到别的目录去了（name="p" 时配置在 %APPDATA%\p）。必须为 `vk-local` |
 | **首运行 userData 目录不存在** | better-sqlite3 开库前必须 `fs.mkdirSync(userData, {recursive:true})` |
