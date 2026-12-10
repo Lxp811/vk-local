@@ -1095,3 +1095,226 @@ impl Mirror {
         })
     }
 }
+
+// ---------- M2 Task 3: 合并引擎纯函数 ----------
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn op(id: i64, task: i64, field: &str, old: Option<&str>, new: &str, ts: &str) -> EditOp {
+        EditOp {
+            id,
+            task_id: task,
+            field: field.to_string(),
+            old_value: old.map(|s| s.to_string()),
+            new_value: new.to_string(),
+            created_at: ts.to_string(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn server_untouched_keeps_local_edit() {
+        let v = merge_field("title", Some("A"), "B", 1000, Some("A"), 2000);
+        assert_eq!(v, MergeVerdict::Keep);
+    }
+
+    #[test]
+    fn server_converged_drops() {
+        let v = merge_field("title", Some("A"), "B", 1000, Some("B"), 2000);
+        assert_eq!(v, MergeVerdict::Drop);
+    }
+
+    #[test]
+    fn server_newer_wins() {
+        let v = merge_field("title", Some("A"), "B", 1000, Some("C"), 2000);
+        assert_eq!(v, MergeVerdict::Drop);
+    }
+
+    #[test]
+    fn local_newer_wins_and_tie_goes_local() {
+        let v = merge_field("title", Some("A"), "B", 3000, Some("C"), 2000);
+        assert_eq!(v, MergeVerdict::Keep);
+        let tie = merge_field("title", Some("A"), "B", 2000, Some("C"), 2000);
+        assert_eq!(tie, MergeVerdict::Keep, "平手归本地");
+    }
+
+    #[test]
+    fn due_null_and_zero_date_are_equivalent() {
+        // base 本地记的 None，服务器现值是零日期占位 → 等价于「远端没动」
+        let v1 = merge_field("due_date", None, "2026-12-25T00:00:00+08:00", 1000, Some("0001-01-01T00:00:00Z"), 2000);
+        assert_eq!(v1, MergeVerdict::Keep);
+        // 反向：base 是零日期、服务器回 null/缺失
+        let v2 = merge_field("due_date", Some("0001-01-01T00:00:00Z"), "null", 1000, None, 2000);
+        assert_eq!(v2, MergeVerdict::Keep);
+    }
+
+    #[test]
+    fn absent_server_row_keeps_for_push_adjudication() {
+        let v = merge_field("title", Some("A"), "B", 1000, None, 2000);
+        assert_eq!(v, MergeVerdict::Keep);
+    }
+
+    #[test]
+    fn collapse_groups_by_task_orders_fields_and_picks_base_new() {
+        let ops = vec![
+            op(1, 7, "due_date", Some("D0"), "\"D1\"", "2026-12-10T03:00:00Z"),
+            op(2, 5, "title", Some("A"), "\"B\"", "2026-12-10T01:00:00Z"),
+            op(3, 5, "title", Some("A"), "\"C\"", "2026-12-10T02:00:00Z"),
+            op(4, 5, "done", Some("false"), "true", "2026-12-10T02:30:00Z"),
+        ];
+        let groups = collapse_ops(&ops);
+        assert_eq!(groups.len(), 2, "两个 task 分组");
+        assert_eq!(groups[0].task_id, 5, "task 5 最老 op（01:00）在前");
+        assert_eq!(groups[1].task_id, 7);
+        let g5 = &groups[0];
+        assert_eq!(g5.fields.len(), 2, "title/done 两字段");
+        let title = g5.fields.iter().find(|f| f.field == "title").unwrap();
+        assert_eq!(title.base.as_deref(), Some("A"), "base 取最老 old");
+        assert_eq!(title.new, "\"C\"", "new 取最新");
+        let done = g5.fields.iter().find(|f| f.field == "done").unwrap();
+        assert_eq!(done.new, "true");
+        let g7 = &groups[1];
+        assert_eq!(g7.fields[0].field, "due_date");
+    }
+
+    #[test]
+    fn unparsable_server_updated_local_wins() {
+        let v = merge_field("title", Some("A"), "B", 1000, Some("C"), 0);
+        assert_eq!(v, MergeVerdict::Keep, "updated 解析失败按 0，本地必胜");
+    }
+
+    #[test]
+    fn iso_to_unix_parses_offsets_and_fractional() {
+        assert_eq!(iso_to_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso_to_unix("2026-12-10T07:08:34Z"), Some(1796886514));
+        assert_eq!(iso_to_unix("2026-12-10T15:08:34+08:00"), Some(1796886514), "带时区偏移");
+        assert_eq!(iso_to_unix("2026-12-10T07:08:34.837477299Z"), Some(1796886514), "纳秒精度");
+        assert_eq!(iso_to_unix("garbage"), None);
+        assert_eq!(iso_to_unix("0001-01-01T00:00:00Z"), Some(-62135596800));
+    }
+}
+
+// ---------- M2 Task 3 实现: 合并引擎 ----------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldEdit {
+    pub field: String,
+    pub base: Option<String>,
+    pub new: String,
+    pub ts_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskEdits {
+    pub task_id: i64,
+    pub oldest_ts_unix: i64,
+    pub fields: Vec<FieldEdit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MergeVerdict {
+    Keep,
+    Drop,
+}
+
+// RFC3339 → unix 秒（秒级/纳秒/时区偏移通吃；解析失败 None）
+pub fn iso_to_unix(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+// due_date 归一化：None 与零日期占位同归「无日期」哨兵（比较相等性用）
+pub fn norm_due(v: Option<&str>) -> String {
+    match v {
+        None => "~none~".to_string(),
+        Some(s) if s.starts_with("0001-01-01") => "~none~".to_string(),
+        Some(s) => s.to_string(),
+    }
+}
+
+// 同字段多条 pending op 折叠：base=最老 old_value，new/ts=最新 op；task 按最老 op 时间升序
+pub fn collapse_ops(ops: &[EditOp]) -> Vec<TaskEdits> {
+    let mut per_task: Vec<(i64, Vec<(String, Option<String>, String, i64, i64)>)> = Vec::new();
+    for o in ops {
+        let ts = iso_to_unix(&o.created_at).unwrap_or(0);
+        let entry = per_task.iter_mut().find(|(t, _)| *t == o.task_id);
+        match entry {
+            Some((_, fields)) => fields.push((o.field.clone(), o.old_value.clone(), o.new_value.clone(), ts, o.id)),
+            None => per_task.push((o.task_id, vec![(o.field.clone(), o.old_value.clone(), o.new_value.clone(), ts, o.id)])),
+        }
+    }
+    let mut groups: Vec<TaskEdits> = per_task
+        .into_iter()
+        .map(|(task_id, fields)| {
+            let mut fields = fields;
+            fields.sort_by_key(|(_, _, _, _, id)| *id);
+            let oldest = fields.iter().map(|(_, _, _, ts, _)| *ts).min().unwrap_or(0);
+            let mut out: Vec<FieldEdit> = Vec::new();
+            for (field, _, _, _, _) in &fields {
+                if out.iter().any(|f: &FieldEdit| &f.field == field) {
+                    continue;
+                }
+                let same: Vec<&(String, Option<String>, String, i64, i64)> =
+                    fields.iter().filter(|(f, _, _, _, _)| f == field).collect();
+                let base = same.first().and_then(|(_, o, _, _, _)| o.clone());
+                let latest = same.last().unwrap();
+                out.push(FieldEdit {
+                    field: field.clone(),
+                    base,
+                    new: latest.2.clone(),
+                    ts_unix: latest.3,
+                });
+            }
+            TaskEdits { task_id, oldest_ts_unix: oldest, fields: out }
+        })
+        .collect();
+    groups.sort_by_key(|g| g.oldest_ts_unix);
+    groups
+}
+
+// 每字段三方合并裁决（S=本轮拉到的服务器现值；None=任务不在拉取结果 → 推送裁决）
+pub fn merge_field(
+    field: &str,
+    base: Option<&str>,
+    new: &str,
+    ts_unix: i64,
+    server_now: Option<&str>,
+    server_updated_unix: i64,
+) -> MergeVerdict {
+    let Some(s) = server_now else {
+        return MergeVerdict::Keep;
+    };
+    let eq = if field == "due_date" {
+        norm_due(base) == norm_due(Some(s))
+    } else {
+        base == Some(s)
+    };
+    if eq {
+        return MergeVerdict::Keep; // 远端没动 → 推本地
+    }
+    let s_eq_new = if field == "due_date" {
+        norm_due(Some(s)) == norm_due(json_str_or_none(new).as_deref())
+    } else {
+        s == new
+    };
+    if s_eq_new {
+        return MergeVerdict::Drop; // 远端已收敛
+    }
+    if ts_unix >= server_updated_unix {
+        MergeVerdict::Keep
+    } else {
+        MergeVerdict::Drop
+    }
+}
+
+// new_value 是 JSON：due_date 的服务器值与 JSON 值比较时解码（null → 无日期哨兵）
+fn json_str_or_none(json: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Null) => None,
+        Ok(v) => v.as_str().map(|s| s.to_string()).or(Some(json.to_string())),
+        Err(_) => Some(json.to_string()),
+    }
+}
