@@ -514,7 +514,13 @@ fn ensure_runtime_ready(
 async fn save_config(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, patch: serde_json::Map<String, serde_json::Value>) -> Result<SaveResult, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let pairs: Vec<(String, serde_json::Value)> = patch.into_iter().collect();
-    let merged = config::save(&data_dir, &pairs);
+    let merged = match config::save(&data_dir, &pairs) {
+        Ok(c) => c,
+        Err(e) => {
+            // 写盘失败如实报错（M1 审查：曾假报保存成功）
+            return Ok(SaveResult { ok: false, project_id: None, error: Some(format!("配置写盘失败：{e}")) });
+        }
+    };
     let (api, default_title) = {
         let mut st = shared.lock().unwrap();
         st.config = Some(merged.clone());
