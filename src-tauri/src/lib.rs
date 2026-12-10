@@ -191,7 +191,13 @@ fn rebuild_tray(app: &AppHandle) {
     )
     .unwrap();
     let _ = tray.set_menu(Some(menu));
-    let _ = tray.set_tooltip(Some(format!("vk-local — {pending_text}")));
+    // 热键占用时托盘可见提示（M1 遗留：原先只有菜单标签降级，无 tooltip 提示）
+    let tooltip = if st.hotkey_ok {
+        format!("vk-local — {pending_text}")
+    } else {
+        format!("vk-local — {pending_text}（热键 {HOTKEY_LABEL} 被占用，用菜单入口）")
+    };
+    let _ = tray.set_tooltip(Some(tooltip));
 }
 
 fn toggle_quickadd(app: &AppHandle) {
