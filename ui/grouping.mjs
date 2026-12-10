@@ -15,8 +15,10 @@ function addDays(now, days) {
 }
 
 const byDueThenTitle = (a, b) => {
-  const ka = a.dueDate ? dayKey(a.dueDate) : "9999";
-  const kb = b.dueDate ? dayKey(b.dueDate) : "9999";
+  // 零日期占位与无日期同沉底（deferred minor：服务器对无日期任务实际返回 0001-01-01 字符串）
+  const sink = (d) => (!d || d.startsWith("0001-01-01") ? "9999" : dayKey(d));
+  const ka = sink(a.dueDate);
+  const kb = sink(b.dueDate);
   if (ka !== kb) return ka < kb ? -1 : 1;
   return String(a.title).localeCompare(String(b.title), "zh");
 };

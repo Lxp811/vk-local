@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dayKey, assembleView } from "../ui/grouping.mjs";
+import { dayKey, assembleView, sortDueTitle } from "../ui/grouping.mjs";
 
 // 语义平移自 test/collect.test.mjs + M1 六组扩展
 
@@ -136,3 +136,21 @@ test("pending_group_sorted_by_created_at", () => {
   const v = assembleView([], pending, now);
   assert.deepEqual(v.pending.map((t) => t.id), ["o1", "o2"]);
 });
+
+// ---------- deferred minors：项目视图列表排序，零日期占位沉底 ----------
+
+test("sortDueTitle sinks zero-date placeholders to the end", () => {
+  const tasks = [
+    { id: 1, title: "有日期乙", dueDate: "2026-12-20T00:00:00+08:00" },
+    { id: 2, title: "零日期", dueDate: "0001-01-01T00:00:00Z" },
+    { id: 3, title: "有日期甲", dueDate: "2026-12-10T00:00:00+08:00" },
+    { id: 4, title: "无日期", dueDate: null },
+  ];
+  const sorted = tasks.slice().sort(sortDueTitle);
+  assert.deepEqual(
+    sorted.map((t) => t.id),
+    [3, 1, 2, 4],
+    "due 升序在前；沉底组（零日期＋无日期）按 title 拼音序（零líng < 无wú）"
+  );
+});
+
