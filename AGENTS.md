@@ -46,7 +46,9 @@
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
 
 - 建项目 `PUT /api/v1/projects`（**可带 parent_project_id**，vk-local=id 5、个人研发=id 2）；建任务 `PUT /api/v1/projects/{id}/tasks`；**更新任务 `POST /api/v1/tasks/{id}`**
-- 列任务 `GET /api/v1/tasks`（v2.8 没有 `/tasks/all`），参数 `filter`（如 `done = false`）、`s`（搜索）、`page`/`per_page=50`
+- **建任务返回 201 Created（非 200）**（2026-12-10 验收实测）：成功判定必须按 2xx 族——`status != 200` 判定会把成功当失败，补投循环无限重投（曾实锤堆出重复任务）
+- 列任务 `GET /api/v1/tasks`（v2.8 没有 `/tasks/all`），参数 `filter`（如 `done = false`）、`s`（搜索）、`page`/`per_page=50`；tasks 端点分页正常（超界页返回 `[]`）
+- **列项目 `GET /api/v1/projects` 的虚拟项目 My Open Tasks（id=-2）每页都混入**（2026-12-10 实测 page=2/3 均返回 `[-2]`，空页永不出现）——分页终止必须用「当页不满 per_page」＋按 id 去重，**不能用空页终止**（曾实锤导致翻满 200 页、UNIQUE 炸库、全量同步永失败）
 - `s=` 与 `filter=` 官方明确不能同请求组合
 - due 日期约定存 `<YYYY-MM-DD> T00:00:00+08:00`（上海零点）；**显示**要用日历日换算（UTC 截断会偏一天，踩过）
 - 401 的约定文案：`Vikunja 认证失败：检查 VIKUNJA_API_TOKEN`
