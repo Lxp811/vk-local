@@ -291,6 +291,12 @@ async fn try_flush_inner(app: &AppHandle, shared: &Arc<SharedApp>) {
         }
     }
     rebuild_tray(app);
+    if !r.sent_pairs.is_empty() {
+        // M1 遗留：补投结果对得上具体 outbox 行（local id ↔ server id）
+        if let Ok(d) = app.path().app_data_dir() {
+            boot_log(&d, &format!("flush sent {} task(s): {:?}", r.sent_pairs.len(), r.sent_pairs));
+        }
+    }
     if r.flushed > 0 {
         trigger_mirror(shared); // 补投成功即保鲜镜像（V8 无缝隙——审查 I4）
     }
@@ -376,28 +382,26 @@ async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, tit
     boot_log(&data_dir, &format!("quick-add: {}", &title.chars().take(30).collect::<String>()));
 
     // 锁内只做同步工作：入队 + 克隆 Arc，await 在锁外（平移 main.cjs quick-add handler）
-    let (ob, api, project_id, id, queue_after) = {
+    let (ob, api, project_id) = {
         let st = shared.lock().unwrap();
         let Some(ob) = st.outbox.as_ref() else {
             return Ok(CaptureResult { mode: "error".into(), task_id: None, queue: None, error: Some("outbox 未初始化".into()) });
         };
-        let id = ob.enqueue(&title);
-        let queue = ob.counts().queue;
-        (ob.clone(), st.api.clone(), st.project_id, id, queue)
+        (ob.clone(), st.api.clone(), st.project_id)
     };
 
     let mut result = match (api, project_id) {
-        (Some(api), Some(pid)) => match api.create_task(pid, &title).await {
-            Ok(task_id) => {
-                ob.mark_sent(id);
-                CaptureResult { mode: "sent".into(), task_id: Some(task_id), queue: None, error: None }
-            }
-            Err(e) => {
-                ob.mark_failed(id, &e.message);
-                CaptureResult { mode: "queued".into(), task_id: None, queue: Some(ob.counts().queue), error: Some(e.message) }
-            }
-        },
-        _ => CaptureResult { mode: "queued".into(), task_id: None, queue: Some(queue_after), error: None },
+        (Some(api), Some(pid)) => {
+            // 直投核心（capture_direct，flush.rs 可测单元；语义与原内联分支一致）
+            let (id, mode, task_id, err) =
+                flush::capture_direct(ob.as_ref(), api.as_ref(), pid, &title).await;
+            let _ = id;
+            CaptureResult { mode: mode.into(), task_id, queue: None, error: err }
+        }
+        _ => {
+            ob.enqueue(&title);
+            CaptureResult { mode: "queued".into(), task_id: None, queue: Some(ob.counts().queue), error: None }
+        }
     };
     if result.mode == "queued" {
         result.queue = Some(ob.counts().queue); // 以最终状态为准（直投失败已 markFailed）

@@ -5,34 +5,58 @@
 use crate::api::TaskCreator;
 use crate::outbox::Outbox;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FlushResult {
     pub flushed: usize,
     pub failed: usize,
     pub stopped: bool,
+    pub sent_pairs: Vec<(i64, i64)>, // (本地 outbox id, 服务器 task id)——M1 遗留：结果可对上行
 }
 
 pub async fn flush_once(outbox: &Outbox, api: &impl TaskCreator, project_id: i64) -> FlushResult {
     let queue = outbox.queue();
     if queue.is_empty() {
-        return FlushResult { flushed: 0, failed: 0, stopped: false };
+        return FlushResult { flushed: 0, failed: 0, stopped: false, sent_pairs: vec![] };
     }
     let mut flushed = 0usize;
     let mut failed = 0usize;
+    let mut sent_pairs = Vec::new();
     for row in queue {
         match api.create_task(project_id, &row.title).await {
-            Ok(_) => {
+            Ok(server_id) => {
                 outbox.mark_sent(row.id);
+                sent_pairs.push((row.id, server_id));
                 flushed += 1;
             }
             Err(err) => {
                 outbox.mark_failed(row.id, &err.message);
                 failed += 1;
-                return FlushResult { flushed, failed, stopped: true };
+                return FlushResult { flushed, failed, stopped: true, sent_pairs };
             }
         }
     }
-    FlushResult { flushed, failed, stopped: false }
+    FlushResult { flushed, failed, stopped: false, sent_pairs }
+}
+
+// 直投核心（quick_add 在线分支）：入队→直投→标记。返回 (本地 id, 模式, 服务器 id, 错误)。
+// 抽出为可测单元（M1 遗留：直投失败路径无组件级测试）。
+pub async fn capture_direct(
+    ob: &Outbox,
+    api: &impl TaskCreator,
+    project_id: i64,
+    title: &str,
+) -> (i64, &'static str, Option<i64>, Option<String>) {
+    let id = ob.enqueue(title);
+    match api.create_task(project_id, title).await {
+        Ok(task_id) => {
+            ob.mark_sent(id);
+            (id, "sent", Some(task_id), None)
+        }
+        Err(e) => {
+            ob.mark_failed(id, &e.message);
+            (id, "queued", None, Some(e.message))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -44,7 +68,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    fn temp_db(tag: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn temp_db(tag: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("vk-flush-test-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -52,19 +76,19 @@ mod tests {
         (dir, path)
     }
 
-    struct StubApi {
-        behavior: Box<dyn Fn(i64, &str, usize) -> Result<i64, ApiError> + Send + Sync>,
-        created: Mutex<Vec<String>>,
+    pub(crate) struct StubApi {
+        pub(crate) behavior: Box<dyn Fn(i64, &str, usize) -> Result<i64, ApiError> + Send + Sync>,
+        pub(crate) created: Mutex<Vec<String>>,
     }
 
     impl StubApi {
-        fn ok_all() -> Self {
+        pub(crate) fn ok_all() -> Self {
             StubApi {
                 behavior: Box::new(|_, _, n| Ok((n + 1) as i64)),
                 created: Mutex::new(vec![]),
             }
         }
-        fn fail_first() -> Self {
+        pub(crate) fn fail_first() -> Self {
             StubApi {
                 behavior: Box::new(|_, _, n| {
                     if n == 0 {
@@ -109,7 +133,7 @@ mod tests {
         let ob = Outbox::open(&path).unwrap();
         let api = StubApi::ok_all();
         let r = flush_once(&ob, &api, 3).await;
-        assert_eq!(r, FlushResult { flushed: 0, failed: 0, stopped: false });
+        assert_eq!(r, FlushResult { flushed: 0, failed: 0, stopped: false, sent_pairs: vec![] });
         assert!(api.created.lock().unwrap().is_empty()); // api 不被调用
         ob.close();
         fs::remove_dir_all(&_dir).unwrap();
@@ -163,4 +187,87 @@ mod tests {
         ob.close();
         fs::remove_dir_all(&_dir).unwrap();
     }
+}
+
+// ---------- M1-minors 7c: flush 本地 id + 直投可测核心 ----------
+
+#[cfg(test)]
+mod minors7c {
+    use super::*;
+    use super::tests::{temp_db, StubApi};
+    use crate::api::ApiError;
+    use crate::outbox::Counts;
+    use std::fs;
+    use std::sync::Mutex;
+
+
+#[tokio::test]
+async fn flush_result_reports_local_server_pairs() {
+    let (_dir, path) = temp_db("pairs");
+    let ob = Outbox::open(&path).unwrap();
+    let a = ob.enqueue("第一条");
+    let b = ob.enqueue("第二条");
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let api = StubApi {
+        behavior: Box::new(move |_, _, _| {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(100 + n as i64)
+        }),
+        created: Mutex::new(vec![]),
+    };
+    let r = flush_once(&ob, &api, 3).await;
+    assert_eq!(r.sent_pairs, vec![(a, 101), (b, 102)], "按序报告 (local, server) 对");
+    assert_eq!(r.flushed, 2);
+    ob.close();
+    fs::remove_dir_all(&_dir).unwrap();
+}
+
+#[tokio::test]
+async fn flush_failure_keeps_pairs_empty_but_prior_pairs_kept() {
+    let (_dir, path) = temp_db("pairsfail");
+    let ob = Outbox::open(&path).unwrap();
+    ob.enqueue("会炸的");
+    ob.enqueue("第二条");
+    let api = StubApi::fail_first();
+    let r = flush_once(&ob, &api, 3).await;
+    assert_eq!(r.flushed, 0);
+    assert_eq!(r.failed, 1);
+    assert!(r.sent_pairs.is_empty(), "失败轮无成功对");
+    ob.close();
+    fs::remove_dir_all(&_dir).unwrap();
+}
+
+#[tokio::test]
+async fn capture_direct_sent_marks_sent_with_ids() {
+    let (_dir, path) = temp_db("direct-ok");
+    let ob = Outbox::open(&path).unwrap();
+    let api = StubApi::ok_all();
+    let (id, mode, task_id, err) = capture_direct(&ob, &api, 3, "直投成功").await;
+    assert_eq!(mode, "sent");
+    assert_eq!(task_id, Some(1));
+    assert!(err.is_none());
+    assert_eq!(ob.counts(), Counts { queue: 0, sent: 1, failed: 0 });
+    assert!(id > 0);
+    ob.close();
+    fs::remove_dir_all(&_dir).unwrap();
+}
+
+#[tokio::test]
+async fn capture_direct_failure_marks_failed_and_stays_queued() {
+    let (_dir, path) = temp_db("direct-fail");
+    let ob = Outbox::open(&path).unwrap();
+    let api = StubApi {
+        behavior: Box::new(|_, _, _| Err(ApiError { status: 500, message: "网络炸了".into() })),
+        created: Mutex::new(vec![]),
+    };
+    let (_id, mode, task_id, err) = capture_direct(&ob, &api, 3, "直投失败").await;
+    assert_eq!(mode, "queued");
+    assert_eq!(task_id, None);
+    assert_eq!(err.as_deref(), Some("网络炸了"));
+    let q = ob.queue();
+    assert_eq!(q.len(), 1, "失败任务留在队列");
+    assert_eq!(q[0].status, "failed");
+    ob.close();
+    fs::remove_dir_all(&_dir).unwrap();
+}
 }
