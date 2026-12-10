@@ -1681,11 +1681,11 @@ mod push_tests {
     #[tokio::test]
     async fn reconcile_exempts_pending_and_pushed_rows() {
         let (_d, m) = temp("keep");
-        // X=999：不在拉取结果里、有 op、推送 500 → op 保留 → 行豁免保留
+        // task 2：done op 推送成功（先入队→分组在前）→ 响应 done=true → 行保留且 done=1
         m.upsert_tasks(&[tr(999, "X", "old", false), tr(2, "T", "old", false)], "f").unwrap();
-        m.enqueue_edit(999, "title", Some("X"), "\"X2\"", &iso(NOW)).unwrap();
-        // task 2：done op 推送成功 → 响应 done=true → 行保留且 done=1
         m.enqueue_edit(2, "done", Some("false"), "true", &iso(NOW)).unwrap();
+        // X=999：不在拉取结果里、有 op、推送 500 → op 保留 → 行豁免保留
+        m.enqueue_edit(999, "title", Some("X"), "\"X2\"", &iso(NOW)).unwrap();
         let upd = StubUpdater::custom(|id, _b| {
             if id == 999 {
                 Err(ApiError { status: 500, message: "boom".into() })
@@ -1705,6 +1705,8 @@ mod push_tests {
         assert!(t2.done_pending, "done=true 行显示已完成待同步");
         assert!(m.pending_ops_for_task(999).len() == 1, "999 的 op 保留");
         assert!(out.push_failed.is_some());
+        // 推送成功 → 下一轮强制全量（done 行 60s 内被 reconcile 清理；撤销场景无缝返回）
+        assert_eq!(m.meta_get("last_full_sync").as_deref(), Some("0"));
         m.close();
         std::fs::remove_dir_all(&_d).unwrap();
     }
@@ -1869,6 +1871,11 @@ async fn m2_sync_pending<T: crate::api::Transport, U: crate::api::TaskUpdater>(
     let deleted = mirror.reconcile(&keep).map_err(|e| e.to_string())?;
     mirror.meta_set("last_full_sync", &now_unix.to_string());
     mirror.meta_set("last_inc_sync", &now_unix.to_string());
+    if pushed > 0 {
+        // 本轮推送成功 → 下一轮强制全量：done=true 行尽快被 reconcile 清理、
+        // 撤销场景（push done=false）由全量拉取无缝带回（消除 inc 水位缝隙）
+        mirror.meta_set("last_full_sync", "0");
+    }
     Ok(SyncOutcome {
         mode: "full",
         upserted: rows.len(),
