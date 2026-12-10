@@ -1375,6 +1375,19 @@ pub fn merge_field(
 }
 
 // 规则 2 判定（engine 与 merge_field 共用语义）：服务器现值 == 本地新值（due 归一化）
+// 空操作判定：op 折叠后的新值与镜像行现值相同（due 走归一化）——不必请求服务器
+fn is_noop_edit(field: &str, v: &serde_json::Value, base: &crate::api::TaskRow) -> bool {
+    match field {
+        "title" => v.as_str().map(|x| x == base.title).unwrap_or(false),
+        "due_date" => {
+            let new_norm = if v.is_null() { norm_due(None) } else { norm_due(v.as_str()) };
+            new_norm == norm_due(base.due_date.as_deref())
+        }
+        "done" => v.as_bool().map(|b| b == base.done).unwrap_or(false),
+        _ => false,
+    }
+}
+
 pub fn is_converged(field: &str, new_json: &str, server_now: Option<&str>) -> bool {
     let Some(sn) = server_now else { return false };
     let new_decoded = json_str_or_none(new_json);
@@ -1784,6 +1797,93 @@ mod push_tests {
         m.close();
         std::fs::remove_dir_all(&_d).unwrap();
     }
+
+    // ---------- deferred minors：空操作跳过 / 响应守卫 / 双字段单请求 ----------
+
+    // collapse 后 new==base（勾选又取消折叠回 false）：无有效变更 → 不 POST
+    #[tokio::test]
+    async fn no_op_edits_skip_post_but_clear_ops() {
+        let (_d, m) = temp("noop");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "done", Some("false"), "true", &iso(NOW)).unwrap();
+        m.enqueue_edit(5, "done", Some("false"), "false", &iso(NOW + 5)).unwrap();
+        let upd = StubUpdater::ok_all();
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &fetcher, &m, NOW).await.unwrap();
+        assert_eq!(upd.calls.lock().unwrap().len(), 0, "无有效变更不请求");
+        assert_eq!(out.pushed, 0);
+        assert!(m.pending_ops().unwrap().is_empty(), "空操作 op 清理");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    // 响应体异常（title 空）→ 不信任、op 保留重试（spec §八：只信 id/updated）
+    #[tokio::test]
+    async fn suspicious_response_keeps_ops_for_retry() {
+        let (_d, m) = temp("badresp");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let upd = StubUpdater::custom(|id, _b| {
+            Ok(TaskRow { title: String::new(), ..row_resp(id, false) })
+        });
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &fetcher, &m, NOW).await.unwrap();
+        assert_eq!(out.pushed, 0);
+        assert!(out.push_failed.is_some(), "异常响应当作失败重试");
+        assert_eq!(m.pending_ops().unwrap().len(), 1, "op 保留");
+        assert_eq!(m.task_row(5).unwrap().title, "A", "底层镜像行不被空标题污染（overlay 显示 B 属预期）");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    // 测试缺口：单请求双字段载荷（title + due_date 同 task）
+    #[tokio::test]
+    async fn two_field_edits_push_in_one_request() {
+        let (_d, m) = temp("twofield");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        m.enqueue_edit(5, "due_date", Some("0001-01-01T00:00:00Z"), "\"2027-03-01T00:00:00+08:00\"", &iso(NOW + 1)).unwrap();
+        let upd = StubUpdater::ok_all();
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &fetcher, &m, NOW).await.unwrap();
+        let calls = upd.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "同 task 字段合并一次请求");
+        let body: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(body["title"], serde_json::json!("B"));
+        assert_eq!(body["due_date"], serde_json::json!("2027-03-01T00:00:00+08:00"));
+        assert_eq!(body["done"], serde_json::json!(false));
+        assert_eq!(out.pushed, 2, "两个字段各计一次");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    // 测试缺口：pull 5xx（状态码失败）同样不推送
+    #[tokio::test]
+    async fn pull_5xx_blocks_push() {
+        let (_d, m) = temp("pull5xx");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let stub = MiniStub::new(|u| {
+            if u.contains("/api/v1/tasks") {
+                Some(Err(500))
+            } else {
+                Some(Ok("[]".to_string()))
+            }
+        });
+        let upd = StubUpdater::ok_all();
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let r = sync_once(&api, &upd, &api, &m, NOW).await;
+        assert!(r.is_err());
+        assert_eq!(upd.calls.lock().unwrap().len(), 0, "5xx 同样绝不推送");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
 }
 
 // ---------- M2 Task 4 实现: 推送引擎 ----------
@@ -2006,6 +2106,18 @@ pub async fn push_task_ops<U: crate::api::TaskUpdater, F: crate::api::TaskFetche
         },
     };
     let base_row = row.unwrap();
+    // 空操作过滤：折叠后与现值相同的字段不推（deferred minor——不白 bump 服务器 updated）
+    overrides.retain(|(f, v)| !is_noop_edit(f, v, &base_row));
+    pushed_fields.retain(|fe| overrides.iter().any(|(f, _)| *f == fe.field.as_str()));
+    if overrides.is_empty() {
+        let alive_ids: Vec<i64> = fresh
+            .iter()
+            .filter(|o| snap_set.contains(&o.id))
+            .map(|o| o.id)
+            .collect();
+        mirror.delete_ops(&alive_ids);
+        return Ok(0);
+    }
     // C1：服务器已完成且本次没有撤销 op（done 覆盖）→ title/due 编辑让位，绝不复活
     if base_row.done && !pushed_fields.iter().any(|f| f.field == "done") {
         let ids: Vec<i64> = fresh.iter().filter(|o| snap_set.contains(&o.id)).map(|o| o.id).collect();
@@ -2015,7 +2127,6 @@ pub async fn push_task_ops<U: crate::api::TaskUpdater, F: crate::api::TaskFetche
             task_id
         )));
     }
-    let row_ref = Some(&base_row);
     let ov = |f: &str| overrides.iter().find(|(k, _)| *k == f).map(|(_, v)| v.clone());
     let mut payload = serde_json::Map::new();
     payload.insert(
@@ -2053,6 +2164,13 @@ pub async fn push_task_ops<U: crate::api::TaskUpdater, F: crate::api::TaskFetche
             return Err(PushErr::Retry(msg));
         }
     };
+    // 响应体异常守卫（spec §八只承诺 id/updated）：title 为空说明形状不可信——op 保留重试，
+    // 绝不让空标题污染镜像行
+    if resp.title.trim().is_empty() {
+        let msg = "响应体异常（title 为空），下轮重试".to_string();
+        mirror.set_op_errors(&snap_alive, &msg);
+        return Err(PushErr::Retry(msg));
+    }
     // 成功：删快照中仍存 op；快照外同字段 op rebase base=已推值；镜像行用响应体更新
     mirror.delete_ops(&snap_alive);
     for fe in &pushed_fields {
