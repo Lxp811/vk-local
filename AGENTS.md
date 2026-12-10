@@ -11,7 +11,7 @@
 - **M0（已交付，2026-12-09）**：托盘＋全局快捷键（默认 `Alt+Shift+V`）秒记 → 在线直投 NAS，断网进本地
   SQLite 收件箱（outbox），60s 轮询自动补投。设计文档：`docs/superpowers/specs/2026-12-04-vk-local-m0-design.md`
 - **M1（已交付，2026-12-10）**：本地只读镜像，托盘「查看任务…」离线浏览——按时间六组（待同步⏳/逾期/今天/明天/以后/无日期）或按项目树（父项目聚合后代）。独立 60s 同步任务（增量优先、语法失败退化全量、每 600s 全量对账），失败不影响录入补投。设计文档：`docs/superpowers/specs/2026-12-10-m1-local-mirror-design.md`
-- **M2（远期）**：双向同步，完整 local-first（同步引擎按 `updated` 逐字段合并）
+- **M2（已交付，2026-12-10）**：双向同步——查看窗离线可编辑（完成/改期/改标题/放弃修改），本地 editlog op 队列秒级生效显示；同步引擎每字段三方合并（base vs 本地新值 vs 服务器现值，时间戳后者胜、2s 内偏差归本地），有未推 op 强制全量拉取（绝不盲推），`POST /api/v1/tasks/{id}` 全三字段推送（省略 due_date＝显式清空——实测）。设计文档：`docs/superpowers/specs/2026-12-10-m2-bidirectional-sync-design.md`
 
 ## 已定决策（不要重新讨论）
 
@@ -38,7 +38,7 @@
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
 | 项目位置 | 2026-12-09 迁至 `E:\001_program_code\000_personal\002_Vikunja`（robocopy 复制，git 历史完整，无空格路径）。**迁出原因**：旧树 `E:\001_program_code\258_Ai_work` 带可继承低完整性标签（见坑账），本项目从此树普通权限启动会静默秒退；新树经实测无标签、普通权限写 %APPDATA% 正常。**旧项目目录与 C 盘 dev-sync 残留（%LOCALAPPDATA%\vk-local-run）已于同日删除**（删前核验：git 干净、HEAD 为新树祖先、零未迁移文件）；旧树根及其标签未动（该树非本项目管辖，DSH 已于 2026-12-09 退出本项目）。迁移后需 `pnpm install --ignore-scripts` 补完安装（junction 重建＋.bin shims；直接 pnpm install 会被 better-sqlite3 gyp 失败中断，见坑账） |
 | 开发/调试（Tauri 版） | `pnpm dev`（= tauri dev，需 cargo 在 PATH）；debug exe 直跑：`src-tauri\target\debug\vk-local.exe`。前端资源在编译期嵌入（`ui/` 改动要重新 `cargo build` 才生效）。launch.json 仅存 node 测试入口＋tauri dev 运行项（Electron 的 app-debug 配方随 Electron 退役）。**改 Rust 代码先杀 vk-local 进程再 build**（exe 被占用 → os error 5）。旧 Electron 排障知识（electron.CMD/.bin shims/install.js/ELECTRON_MIRROR）见 git 历史与坑账 |
-| 日常驱动 | **安装版**：`D:\001_program_exe\vk-local\vk-local.exe`（2026-12-10 装 v0.1.0 Tauri 版，桌面＋开始菜单快捷方式；数据同 `%APPDATA%\com.vk.local`）。旧 Electron 安装（`D:\001_program_exe\VikunjaClient\vk-local`）已于同日卸载。开发时跑 debug 版前先退出安装版（热键互斥） |
+| 日常驱动 | **安装版**：`D:\001_program_exe\vk-local\vk-local.exe`（2026-12-10 装 v0.1.0 Tauri 版，桌面＋开始菜单快捷方式；数据同 `%APPDATA%\com.vk.local`）。**v0.2.0（M2）安装包已出**：`src-tauri\target\release\bundle\nsis\vk-local_0.2.0_x64-setup.exe`，待人工审核后安装。旧 Electron 安装（`D:\001_program_exe\VikunjaClient\vk-local`）已于同日卸载。开发时跑 debug 版前先退出安装版（热键互斥） |
 | Rust 工具链（2026-12-09 装） | rustup 装在 `%USERPROFILE%\.cargo`（rustc/cargo 1.100.1，stable-msvc）；rustup 与 crates 均走镜像（rustup 时设 `RUSTUP_DIST_SERVER=https://rsproxy.cn`，`~/.cargo/config.toml` 里 crates.io 换 rsproxy-sparse）。**VS 18 Enterprise 的 MSVC rustc 认得**（vswhere 带 `VC.Tools` 过滤可查；node-gyp 认不出是它自己老）。crates.io API 国内不通，查版本用 rsproxy sparse 索引 `https://rsproxy.cn/index/<前2>/<次2>/<crate名>` |
 | spike-tauri/ | ADR-0001 的 Tauri 验证骨架（gitignore 不入库），包含 rusqlite 探针＋托盘/热键/失焦隐藏全套。**运行时独占 `Alt+Shift+V`**，与 vk-local 不能并跑；M3/M5 主观测试完托盘菜单退出即可 |
 | 调试日志 | 应用 bootlog 在 `%APPDATA%/com.vk.local/bootlog.txt`（M2 setup→M3 config→M4 ready 三步）；仓库根 `*.txt`、`*.log` 一律不入库（.gitignore 通配），历史探针输出留磁盘即可 |
@@ -50,6 +50,9 @@
 - 列任务 `GET /api/v1/tasks`（v2.8 没有 `/tasks/all`），参数 `filter`（如 `done = false`）、`s`（搜索）、`page`/`per_page=50`；tasks 端点分页正常（超界页返回 `[]`）
 - **列项目 `GET /api/v1/projects` 的虚拟项目 My Open Tasks（id=-2）每页都混入**（2026-12-10 实测 page=2/3 均返回 `[-2]`，空页永不出现）——分页终止必须用「当页不满 per_page」＋按 id 去重，**不能用空页终止**（曾实锤导致翻满 200 页、UNIQUE 炸库、全量同步永失败）
 - `s=` 与 `filter=` 官方明确不能同请求组合
+- **更新任务 `POST /api/v1/tasks/{id}` 部分字段语义（2026-12-10 实测）**：只发 `title`/`done` 各自生效、双字段单请求亦生效；**但省略 `due_date` = 显式清空**（其它字段省略不变）——推送载荷必须带全三字段（镜像行打底＋op 覆盖）。`due_date: null` 清除生效，服务器回显零日期占位；`+08:00` 值会被服务器归一化为 UTC `Z` 存储
+- **服务器时钟略快于本机（2026-12-10 验收实锤）**：本地刚做的编辑在同秒比较中会被判负丢弃——合并引擎带 2s 偏差容忍窗（本地 ts+2s ≥ 服务器 updated 即本地胜）
+- `POST /api/v1/tasks/{不存在id}` → 404；`DELETE /api/v1/tasks/{id}` → 200（客户端 404 = 丢 op 清镜像行并落 bootlog）
 - due 日期约定存 `<YYYY-MM-DD> T00:00:00+08:00`（上海零点）；**显示**要用日历日换算（UTC 截断会偏一天，踩过）
 - 401 的约定文案：`Vikunja 认证失败：检查 VIKUNJA_API_TOKEN`
 - CORS 响应头已含桌面来源；`Inbox/Ideas` 是标题含斜杠的单一项目（解析时全路径精确匹配优先）
@@ -79,12 +82,11 @@
 - **推荐安装位置**：`D:\001_program_exe\vk-local`（安装时可自选目录）
 - 2026-12-09 起 Electron 打包链（electron-builder.yml / ELECTRON_MIRROR / ELECTRON_BUILDER_BINARIES_MIRROR）随 Electron 退役作废，git 历史可查
 
-## M1 遗留小项（2026-12-10 验收审查延期的 minors，不阻塞；M2 顺手可捡）
+## M1 遗留小项处置结果（2026-12-10 M2 顺手捡拾完毕）
 
-- 健壮性：补投 sent 返回丢本地 id（结果对不上具体 outbox 行）；config 空串/null 边界未守护；配置写盘失败仍报保存成功；outbox open 失败静默（托盘在但录入必败）；退出不 checkpoint WAL；失败 streak 双计（手动触发与调度两路都 +1）；直投失败路径无组件级测试
-- 界面：`ui/index.html` 仍是占位文字；view.html 资源引用路径表述不一致（风格）；时间组内任务未按 due 排序
-- 热键被占用无气泡提示（仅菜单入口降级）
-- 验收时已把原清单里的「status!=200 vs 2xx」升级为真 bug 修复（d3a4e4f），不在本清单
+- ✅ 已捡：补投 sent 带本地 id（flush 结果 `(local,server)` 对＋bootlog）；config 空串/null 守护；配置写盘失败如实报错；退出 checkpoint WAL（quit 路径显式 close）；`ui/index.html` 真实说明；view.html 相对引用；组内排序（due 升序/同日按 title/none 按 title/pending 按 createdAt）；托盘 tooltip 热键占用提示；直投失败组件级测试（capture_direct 抽取）
+- ✅ 核实不修：失败 streak「双计」——不实。try_flush_inner 唯一 +1 位点，手动/调度并发由 flushing 标志串行化，两轮失败 +2 是两轮真实计数
+- ⚠️ 仍遗留：outbox open 失败静默（托盘在但录入必败——开库失败的错误只进 bootlog，无托盘提示）；时间组内「按 due 排序」在单一日历日组内不可观察，实际收益在项目视图列表（已按 due 排序）
 
 ## 可复用代码
 
