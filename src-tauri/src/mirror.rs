@@ -361,6 +361,7 @@ pub struct SyncOutcome {
     pub pushed: usize,
     pub push_failed: Option<String>,
     pub dropped_conflicts: usize,
+    pub dropped_404: usize,
 }
 
 pub async fn sync_once<T: crate::api::Transport, U: crate::api::TaskUpdater>(
@@ -418,7 +419,7 @@ async fn m1_sync_inner<T: crate::api::Transport>(
             Ok(rows) => {
                 mirror.upsert_tasks(&rows, &fetched_at).map_err(|e| e.to_string())?;
                 mirror.meta_set("last_inc_sync", &now_unix.to_string());
-                return Ok(SyncOutcome { mode: "inc", upserted: rows.len(), deleted: 0, pushed: 0, push_failed: None, dropped_conflicts: 0 });
+                return Ok(SyncOutcome { mode: "inc", upserted: rows.len(), deleted: 0, pushed: 0, push_failed: None, dropped_conflicts: 0, dropped_404: 0 });
             }
             Err(e) => {
                 // 仅服务器明确拒绝（4xx，非鉴权）才粘住；传输/鉴权/5xx 只当轮退化（审查 I2）
@@ -441,7 +442,7 @@ async fn m1_sync_inner<T: crate::api::Transport>(
     mirror.meta_set("last_full_sync", &now_unix.to_string());
     mirror.meta_set("last_inc_sync", &now_unix.to_string());
     let _ = fell_back;
-    Ok(SyncOutcome { mode: "full", upserted: rows.len(), deleted, pushed: 0, push_failed: None, dropped_conflicts: 0 })
+    Ok(SyncOutcome { mode: "full", upserted: rows.len(), deleted, pushed: 0, push_failed: None, dropped_conflicts: 0, dropped_404: 0 })
 }
 
 const NOW_EPOCH_FALLBACK: &str = "0";
@@ -1631,6 +1632,7 @@ mod push_tests {
         assert!(m.pending_ops().unwrap().is_empty(), "404 清 op");
         assert!(m.view_rows().unwrap().is_empty(), "404 清行");
         assert!(out.push_failed.is_none(), "404 不算失败");
+        assert_eq!(out.dropped_404, 1, "404 计数供 bootlog 留痕（反目标：静默丢编辑）");
         m.close();
         std::fs::remove_dir_all(&_d).unwrap();
     }
@@ -1790,6 +1792,7 @@ async fn m2_sync_pending<T: crate::api::Transport, U: crate::api::TaskUpdater>(
     let groups = collapse_ops(&pending);
     let mut pushed = 0usize;
     let mut dropped_conflicts = 0usize;
+    let mut dropped_404 = 0usize;
     let mut push_failed: Option<String> = None;
     let mut pushed_ids: Vec<i64> = Vec::new();
 
@@ -1844,6 +1847,7 @@ async fn m2_sync_pending<T: crate::api::Transport, U: crate::api::TaskUpdater>(
                 }
             }
             Err(PushErr::Gone(msg)) => {
+                dropped_404 += 1;
                 eprintln!("[vk-local] push 404: task {} 已删除，op 与镜像行清理（{msg}）", g.task_id);
             }
             Err(PushErr::Retry(msg)) => {
@@ -1883,6 +1887,7 @@ async fn m2_sync_pending<T: crate::api::Transport, U: crate::api::TaskUpdater>(
         pushed,
         push_failed,
         dropped_conflicts,
+        dropped_404,
     })
 }
 

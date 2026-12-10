@@ -343,6 +343,9 @@ async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
                 if outcome.dropped_conflicts > 0 {
                     boot_log(&d, &format!("mirror dropped {} conflicting edit(s) (server newer)", outcome.dropped_conflicts));
                 }
+                if outcome.dropped_404 > 0 {
+                    boot_log(&d, &format!("mirror dropped {} edit(s) for tasks deleted on server (404)", outcome.dropped_404));
+                }
             }
         }
         Err(e) => {
