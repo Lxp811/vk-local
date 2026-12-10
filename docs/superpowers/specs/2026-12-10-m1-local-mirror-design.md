@@ -15,8 +15,8 @@ M0 解决了「记」：任何网络下 `Alt+Shift+V` 秒记。但只能记不�
 
 **目标**
 - G1 托盘菜单新增「查看任务…」，打开查看窗（新窗口，约 720×560，可调大小）
-- G2 默认视图：到期日分组清单——逾期 / 今天 / 明天 / 以后 / 无日期 五组（语义复用 `src/collect.js` 的 dayKey/groupTasks：Asia/Shanghai 日历日、零日期 `0001-01-01` 视为无日期）
-- G3 顶栏切换「按时间 / 按项目」：按项目视图 = 顶级项目分区 → 项目 → 任务两段浏览
+- G2 默认视图：到期日分组清单——**待同步 / 逾期 / 今天 / 明天 / 以后 / 无日期 六组**（语义复用 `src/collect.js` 的 dayKey/groupTasks：Asia/Shanghai 日历日、零日期 `0001-01-01` 视为无日期）；「待同步」组 = outbox 里未投出的任务置顶（⏳ 标注），离线刚记的任务立即可见（用户 2026-12-10 确认，覆盖 builder 默认的「不显示」方案）
+- G3 顶栏切换「按时间 / 按项目」：按项目视图 = 左侧项目树（顶级分区做根、子项目嵌套、空项目灰显带 0 计数）＋右侧任务列表；**点父项目 = 聚合它和全部子项目的任务**（用户 2026-12-10 确认）
 - G4 新鲜度可见：顶栏「镜像更新于 HH:mm」＋手动刷新按钮；离线时明示本地镜像时间
 - G5 镜像自动保鲜：启动时、录入成功（直投 sent）后、调度器 60s 轮询中顺带增量同步、手动刷新
 - G6 只读：界面无任何编辑入口；镜像表永不产生回写服务器的请求
@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS mirror_tasks (
 );
 CREATE TABLE IF NOT EXISTS mirror_projects (
   id INTEGER PRIMARY KEY,
-  title TEXT NOT NULL
+  title TEXT NOT NULL,
+  parent_project_id INTEGER          -- NULL = 顶级（builder 检查补：层级必须镜像）
 );
 CREATE TABLE IF NOT EXISTS mirror_meta (
   key TEXT PRIMARY KEY,              -- 'last_full_sync' | 'last_inc_sync'
@@ -83,17 +84,18 @@ CREATE TABLE IF NOT EXISTS mirror_meta (
 ### 5.3 API 扩展（`api.rs`）
 
 - `list_tasks(filter: &str) -> Result<Vec<serde_json::Value>, ApiError>`：分页循环拉全
-- `list_projects() -> Result<Vec<(i64, String)>, ApiError>`
+- `list_projects() -> Result<Vec<(i64, String, Option<i64>)>, ApiError>`（id / title / parent_project_id）
 - 沿用 Transport trait（测试注入 stub），测试平移分页聚合与 filter 拼接
 
 ### 5.4 查看窗（`ui/view.html/js`）
 
 - 新静态窗口 `label: "view"`（720×560，可 resize，有关闭拦截——复用 M0 的 C2 修复模式）
 - 托盘菜单第三项「查看任务…」→ show + focus
-- `invoke("view_data")` 返回 `{tasks:[{id,title,dueDate,projectId,projectTitle,done}], lastSyncOk, lastSyncAt}`，JS 侧移植 collect.js 的 dayKey/groupTasks 做五组分组＋渲染
+- `invoke("view_data")` 返回 `{tasks:[...], pending:[{id,title,createdAt,queue}], projects:[{id,title,parentId}], lastSyncOk, lastSyncAt}`——`pending` = outbox 未投出任务（待同步组数据源）；`projects` 供按项目树渲染（含 parentId）
 - 顶栏：视图切换（按时间/按项目）＋「更新于 HH:mm」＋刷新按钮（`invoke("refresh_mirror")` 触发同步，完成后 `mirror-updated` 事件推新数据）
 - Rust 侧同步完成 → emit `mirror-updated` → view 窗口监听刷新（`core:event:default` 权限已有）
-- 条目显示：标题（主）＋ 到期日（辅，如「12-15」/「今天」组内不重复标）＋ 项目名（辅）
+- 条目显示：标题（主）＋ 到期日（辅，如「12-15」/「今天」组内不重复标）＋ 项目名（辅）；待同步组条目带 ⏳
+- **过渡语义**：任务 flush sent 后，下一轮 mirror 同步把它带进镜像；从「待同步」组消失、按其到期日落入时间分组——不得双显示、不得出现「既不在待同步也不在镜像」的缝隙（必测点）
 
 ### 5.5 验收（V 系列）
 
@@ -106,6 +108,8 @@ CREATE TABLE IF NOT EXISTS mirror_meta (
 | V5 | 断网打开查看窗：本地镜像照常显示（离线可用） |
 | V6 | 镜像同步失败：录入与补投完全不受影响（托盘待同步数照常） |
 | V7 | 全窗无编辑入口；镜像表无任何写向服务器的路径 |
+| V8 | 待同步组过渡：断网记录→出现在待同步组（⏳）；联网补投+同步后→从待同步消失、落入正确时间组；全程无双显示无缝隙 |
+| V9 | 按项目视图：`个人研发` 节点显示聚合任务（含子项目 `vk-local` 的）；空项目灰显带 0 计数 |
 
 ### 5.6 交给实现者的
 
