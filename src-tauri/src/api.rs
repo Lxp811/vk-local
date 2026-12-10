@@ -35,6 +35,11 @@ pub trait Transport: Send + Sync {
 }
 
 // 友好文案：401/403 精确约定；其余通用句式；有响应体时追加前 200 字节细节
+// 成功判定按 2xx 族（Vikunja 建任务实际返回 201 Created——验收实锤）
+fn is_success(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
 pub fn friendly_error(status: u16, method: &str, path: &str, detail: &str) -> ApiError {
     let message = match status {
         401 => FRIENDLY_401.to_string(),
@@ -78,7 +83,7 @@ impl<T: Transport> VikunjaApi<T> {
             .send("GET", &self.url(path), &self.token, None)
             .await
             .map_err(|e| ApiError { status: 0, message: e })?;
-        if resp.status != 200 {
+        if !is_success(resp.status) {
             return Err(friendly_error(resp.status, "GET", path, &resp.body));
         }
         let projects: Vec<serde_json::Value> =
@@ -102,7 +107,7 @@ impl<T: Transport> VikunjaApi<T> {
             .send("PUT", &self.url(&path), &self.token, Some(body))
             .await
             .map_err(|e| ApiError { status: 0, message: e })?;
-        if resp.status != 200 {
+        if !is_success(resp.status) {
             return Err(friendly_error(resp.status, "PUT", &path, &resp.body));
         }
         let task: serde_json::Value =
@@ -254,6 +259,21 @@ mod tests {
         assert_eq!(body["title"], "周报");
     }
 
+    // 验收实锤（2026-12-10）：Vikunja v2.8 PUT /projects/{id}/tasks 返回 201 Created，
+    // 旧判定 `!= 200` 把成功当失败 → mark_failed → 退避轮询无限重投（NAS 堆重复任务）
+    #[tokio::test]
+    async fn create_task_accepts_201_created_with_body() {
+        let stub = Stub::new(|_m, _u, _b| {
+            Some(Resp {
+                status: 201,
+                body: r#"{"id":19,"title":"x","project_id":3}"#.to_string(),
+            })
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let id = api.create_task(3, "x").await.unwrap();
+        assert_eq!(id, 19);
+    }
+
     #[tokio::test]
     async fn unauthorized_message_exactly_matches_convention() {
         let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 401, body: String::new() }));
@@ -345,7 +365,7 @@ async fn fetch_page<T: Transport>(
         .send("GET", &api.url(path), &api.token, None)
         .await
         .map_err(|e| ApiError { status: 0, message: e })?;
-    if resp.status != 200 {
+    if !is_success(resp.status) {
         return Err(friendly_error(resp.status, "GET", path, &resp.body));
     }
     serde_json::from_str(&resp.body)
