@@ -79,6 +79,13 @@
 - **推荐安装位置**：`D:\001_program_exe\vk-local`（安装时可自选目录）
 - 2026-12-09 起 Electron 打包链（electron-builder.yml / ELECTRON_MIRROR / ELECTRON_BUILDER_BINARIES_MIRROR）随 Electron 退役作废，git 历史可查
 
+## M1 遗留小项（2026-12-10 验收审查延期的 minors，不阻塞；M2 顺手可捡）
+
+- 健壮性：补投 sent 返回丢本地 id（结果对不上具体 outbox 行）；config 空串/null 边界未守护；配置写盘失败仍报保存成功；outbox open 失败静默（托盘在但录入必败）；退出不 checkpoint WAL；失败 streak 双计（手动触发与调度两路都 +1）；直投失败路径无组件级测试
+- 界面：`ui/index.html` 仍是占位文字；view.html 资源引用路径表述不一致（风格）；时间组内任务未按 due 排序
+- 热键被占用无气泡提示（仅菜单入口降级）
+- 验收时已把原清单里的「status!=200 vs 2xx」升级为真 bug 修复（d3a4e4f），不在本清单
+
 ## 可复用代码
 
 - 参考实现（同作者、已 TDD、真机验证）：`E:\001_program_code\258_Ai_work\004_AI_Work\vikunja-pm\secretary\pm\src\api.mjs`
