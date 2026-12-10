@@ -54,7 +54,7 @@ pub fn friendly_error(status: u16, method: &str, path: &str, detail: &str) -> Ap
 pub struct VikunjaApi<T: Transport> {
     base: String,
     token: String,
-    http: T,
+    pub(crate) http: T,
 }
 
 impl<T: Transport> VikunjaApi<T> {

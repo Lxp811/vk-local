@@ -242,3 +242,229 @@ mod tests {
         fs::remove_dir_all(&_dir).unwrap();
     }
 }
+
+// ---------- Task 3: 同步引擎 ----------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SyncMode {
+    Full,
+    Incremental,
+}
+
+pub fn decide_sync_mode(
+    last_full_sync: Option<&str>,
+    inc_supported: bool,
+    now_unix: i64,
+    full_interval_s: i64,
+) -> SyncMode {
+    let fresh = last_full_sync
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|t| now_unix - t < full_interval_s)
+        .unwrap_or(false);
+    if fresh && inc_supported {
+        SyncMode::Incremental
+    } else {
+        SyncMode::Full
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncOutcome {
+    pub mode: &'static str,
+    pub upserted: usize,
+    pub deleted: usize,
+}
+
+pub async fn sync_once<T: crate::api::Transport>(
+    api: &crate::api::VikunjaApi<T>,
+    mirror: &Mirror,
+    now_unix: i64,
+) -> Result<SyncOutcome, String> {
+    let inc_supported = mirror.meta_get("inc_supported").map(|v| v != "0").unwrap_or(true);
+    let mode = decide_sync_mode(
+        mirror.meta_get("last_full_sync").as_deref(),
+        inc_supported,
+        now_unix,
+        600,
+    );
+    let fetched_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    // 增量路径；inc_supported=false 或增量请求失败 → 全量兜底（语法失败被记住，审查对齐）
+    let mut fell_back = false;
+    if mode == SyncMode::Incremental {
+        let last_inc = mirror.meta_get("last_inc_sync").unwrap_or_else(|| NOW_EPOCH_FALLBACK.to_string());
+        let filter = format!("done = false && updated > '{last_inc}'");
+        match api.list_tasks(&filter).await {
+            Ok(rows) => {
+                mirror.upsert_tasks(&rows, &fetched_at).map_err(|e| e.to_string())?;
+                mirror.meta_set("last_inc_sync", &now_unix.to_string());
+                return Ok(SyncOutcome { mode: "inc", upserted: rows.len(), deleted: 0 });
+            }
+            Err(_) => {
+                mirror.meta_set("inc_supported", "0"); // 记住不支持
+                fell_back = true;
+            }
+        }
+    }
+
+    // 全量路径：upsert → reconcile(keep=本轮全量 id) → replace_projects
+    let rows = api.list_tasks("done = false").await.map_err(|e| e.to_string())?;
+    mirror.upsert_tasks(&rows, &fetched_at).map_err(|e| e.to_string())?;
+    let keep: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let deleted = mirror.reconcile(&keep).map_err(|e| e.to_string())?;
+    let projects = api.list_projects().await.map_err(|e| e.to_string())?;
+    mirror.replace_projects(&projects).map_err(|e| e.to_string())?;
+    mirror.meta_set("last_full_sync", &now_unix.to_string());
+    mirror.meta_set("last_inc_sync", &now_unix.to_string());
+    // 兜底全量成功≠增量语法恢复——保持 inc_supported=0（引擎 bug：曾在此重写回 1）
+    if !fell_back {
+        mirror.meta_set("inc_supported", "1");
+    }
+    Ok(SyncOutcome { mode: "full", upserted: rows.len(), deleted })
+}
+
+const NOW_EPOCH_FALLBACK: &str = "0";
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use crate::api::{ProjectRow, TaskRow, Transport, VikunjaApi};
+    use std::sync::Mutex as StdMutex;
+
+    struct ApiStub {
+        routes: Box<dyn Fn(&str) -> Option<Result<String, u16>> + Send + Sync>,
+        calls: StdMutex<Vec<String>>,
+    }
+    impl ApiStub {
+        fn new(routes: impl Fn(&str) -> Option<Result<String, u16>> + Send + Sync + 'static) -> Self {
+            ApiStub { routes: Box::new(routes), calls: StdMutex::new(vec![]) }
+        }
+    }
+    impl Transport for ApiStub {
+        async fn send(
+            &self,
+            method: &str,
+            url: &str,
+            _token: &str,
+            _body: Option<String>,
+        ) -> Result<crate::api::Resp, String> {
+            assert_eq!(method, "GET");
+            self.calls.lock().unwrap().push(url.to_string());
+            match (self.routes)(url) {
+                Some(Ok(body)) => Ok(crate::api::Resp { status: 200, body }),
+                Some(Err(status)) => Ok(crate::api::Resp { status, body: String::new() }),
+                None => Ok(crate::api::Resp { status: 404, body: String::new() }),
+            }
+        }
+    }
+
+    fn tasks_body(ids: &[i64]) -> String {
+        let items: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(r#"{{"id":{id},"project_id":3,"title":"t{id}","due_date":null,"updated":"2026-12-09T00:00:00Z"}}"#)
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    const NOW: i64 = 1_734_000_000;
+
+    fn temp(tag: &str) -> (std::path::PathBuf, Mirror) {
+        let dir =
+            std::env::temp_dir().join(format!("vk-sync-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = Mirror::open(&dir.join("outbox.db")).unwrap();
+        (dir, m)
+    }
+
+    #[test]
+    fn decide_mode_table() {
+        let fresh = (NOW - 60).to_string();
+        let expired = (NOW - 3600).to_string();
+        assert_eq!(decide_sync_mode(None, true, NOW, 600), SyncMode::Full);
+        assert_eq!(decide_sync_mode(Some(&fresh), true, NOW, 600), SyncMode::Incremental);
+        assert_eq!(decide_sync_mode(Some(&fresh), false, NOW, 600), SyncMode::Full);
+        assert_eq!(decide_sync_mode(Some(&expired), true, NOW, 600), SyncMode::Full);
+    }
+
+    #[tokio::test]
+    async fn first_sync_full_with_reconcile_and_projects() {
+        let (_dir, m) = temp("full");
+        // 预置一行多余任务——全量对账必须删掉它
+        m.upsert_tasks(&[TaskRow { id: 999, project_id: 3, title: "多余".into(), due_date: None, updated: "x".into() }], "x").unwrap();
+        let stub = ApiStub::new(|u| {
+            if u.contains("/api/v1/tasks") {
+                Some(Ok(tasks_body(&[1, 2])))
+            } else if u.contains("/api/v1/projects") {
+                Some(Ok(format!(
+                    r#"[{{"id":3,"title":"Inbox/Ideas","parent_project_id":null}}]"#
+                )))
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &m, NOW).await.unwrap();
+        assert_eq!(out.mode, "full");
+        assert_eq!(out.upserted, 2);
+        assert_eq!(out.deleted, 1); // 多余行被对账删除
+        let rows = m.view_rows().unwrap();
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(m.meta_get("last_full_sync").as_deref(), Some(&NOW.to_string()[..]));
+        assert_eq!(m.meta_get("inc_supported").as_deref(), Some("1"));
+        m.close();
+        std::fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inc_unsupported_always_goes_full() {
+        let (_dir, m) = temp("no-inc");
+        m.meta_set("inc_supported", "0");
+        m.meta_set("last_full_sync", &(NOW - 60).to_string());
+        let stub = ApiStub::new(|u| {
+            if u.contains("/api/v1/tasks") {
+                Some(Ok(tasks_body(&[5])))
+            } else if u.contains("/api/v1/projects") {
+                Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &m, NOW).await.unwrap();
+        assert_eq!(out.mode, "full");
+        for u in api.http.calls.lock().unwrap().iter() {
+            assert!(!u.contains("updated"), "inc_supported=0 时不得构造增量 filter");
+        }
+        m.close();
+        std::fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inc_failure_falls_back_to_full_and_remembers() {
+        let (_dir, m) = temp("fallback");
+        m.meta_set("last_full_sync", &(NOW - 60).to_string()); // fresh → 本应增量
+        m.meta_set("last_inc_sync", &(NOW - 60).to_string());
+        let stub = ApiStub::new(|u| {
+            if u.contains("updated") {
+                Some(Err(500)) // 增量语法被服务器拒绝
+            } else if u.contains("/api/v1/tasks") {
+                Some(Ok(tasks_body(&[7])))
+            } else if u.contains("/api/v1/projects") {
+                Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &m, NOW).await.unwrap();
+        assert_eq!(out.mode, "full"); // 兜底走全量
+        assert_eq!(m.meta_get("inc_supported").as_deref(), Some("0")); // 记住不支持
+        assert_eq!(m.meta_get("last_full_sync").as_deref(), Some(&NOW.to_string()[..]));
+        m.close();
+        std::fs::remove_dir_all(&_dir).unwrap();
+    }
+}
