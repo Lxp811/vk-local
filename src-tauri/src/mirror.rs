@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS mirror_tasks (
   title TEXT NOT NULL,
   due_date TEXT,
   updated TEXT NOT NULL,
-  fetched_at TEXT NOT NULL
+  fetched_at TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS mirror_projects (
   id INTEGER PRIMARY KEY,
@@ -25,6 +26,16 @@ CREATE TABLE IF NOT EXISTS mirror_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS editlog (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  field TEXT NOT NULL,
+  old_value TEXT,
+  new_value TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_editlog_task ON editlog(task_id, field);
 ";
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +46,9 @@ pub struct ViewRow {
     pub title: String,
     pub due_date: Option<String>,
     pub project_title: Option<String>,
+    pub done: bool,
+    pub edited: bool,
+    pub done_pending: bool,
 }
 
 pub struct Mirror {
@@ -65,6 +79,7 @@ impl Mirror {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate_done_column(&conn);
         Ok(Mirror {
             conn: Mutex::new(Some(conn)),
             inc_supported: std::sync::atomic::AtomicBool::new(true),
@@ -76,10 +91,10 @@ impl Mirror {
             let tx = conn.unchecked_transaction()?;
             {
                 let mut stmt = conn.prepare(
-                    "INSERT OR REPLACE INTO mirror_tasks (id, project_id, title, due_date, updated, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO mirror_tasks (id, project_id, title, due_date, updated, fetched_at, done) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
                 for r in rows {
-                    stmt.execute(rusqlite::params![r.id, r.project_id, r.title, r.due_date, r.updated, fetched_at])?;
+                    stmt.execute(rusqlite::params![r.id, r.project_id, r.title, r.due_date, r.updated, fetched_at, r.done as i64])?;
                 }
             }
             tx.commit()
@@ -148,9 +163,49 @@ impl Mirror {
     }
 
     pub fn view_rows(&self) -> rusqlite::Result<Vec<ViewRow>> {
+        let mut rows = self.view_rows_base()?;
+        // editlog overlay：collapse 后最新 op 覆盖显示值 + edited/done_pending 标记
+        let ops = self.pending_ops()?;
+        let mut by_task: std::collections::HashMap<i64, Vec<&EditOp>> = std::collections::HashMap::new();
+        for o in &ops {
+            by_task.entry(o.task_id).or_default().push(o);
+        }
+        for row in rows.iter_mut() {
+            if let Some(task_ops) = by_task.get(&row.id) {
+                row.edited = true;
+                for o in task_ops {
+                    match o.field.as_str() {
+                        "title" => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&o.new_value) {
+                                if let Some(t) = v.as_str() {
+                                    row.title = t.to_string();
+                                }
+                            }
+                        }
+                        "due_date" => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&o.new_value) {
+                                row.due_date = if v.is_null() { None } else { v.as_str().map(|s| s.to_string()) };
+                            }
+                        }
+                        "done" => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&o.new_value) {
+                                if v.as_bool().unwrap_or(false) {
+                                    row.done_pending = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn view_rows_base(&self) -> rusqlite::Result<Vec<ViewRow>> {
         with_conn!(self, conn, {
             let mut stmt = conn.prepare(
-                "SELECT t.id, t.project_id, t.title, t.due_date, p.title
+                "SELECT t.id, t.project_id, t.title, t.due_date, p.title, t.done
                  FROM mirror_tasks t LEFT JOIN mirror_projects p ON p.id = t.project_id",
             )?;
             let rows = stmt
@@ -161,6 +216,9 @@ impl Mirror {
                         title: r.get(2)?,
                         due_date: r.get(3)?,
                         project_title: r.get(4)?,
+                        done: r.get::<_, i64>(5)? != 0,
+                        edited: false,
+                        done_pending: false,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -728,4 +786,312 @@ mod sync_fix_tests {
 
     // 轻 StdMutex 别名（避免再引 once_cell 之类）
     type StdMutexLite<T> = std::sync::Mutex<T>;
+}
+
+// ---------- M2 Task 2: editlog 存储层 ----------
+
+#[cfg(test)]
+mod editlog_tests {
+    use super::*;
+    use std::fs;
+
+    fn temp(tag: &str) -> (std::path::PathBuf, Mirror) {
+        let dir =
+            std::env::temp_dir().join(format!("vk-edit-test-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let m = Mirror::open(&dir.join("outbox.db")).unwrap();
+        (dir, m)
+    }
+
+    #[test]
+    fn enqueue_and_pending_roundtrip_ordered() {
+        let (_d, m) = temp("roundtrip");
+        let a = m.enqueue_edit(5, "title", Some("A"), "\"B\"", "2026-12-10T01:00:00Z").unwrap();
+        let b = m.enqueue_edit(5, "due_date", Some("2026-12-20T00:00:00+08:00"), "null", "2026-12-10T02:00:00Z").unwrap();
+        let c = m.enqueue_edit(7, "done", Some("false"), "true", "2026-12-10T03:00:00Z").unwrap();
+        assert!(a < b && b < c);
+        let ops = m.pending_ops().unwrap();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].id, a);
+        assert_eq!(ops[0].task_id, 5);
+        assert_eq!(ops[0].field, "title");
+        assert_eq!(ops[0].old_value.as_deref(), Some("A"));
+        assert_eq!(ops[0].new_value, "\"B\"");
+        assert_eq!(ops[0].created_at, "2026-12-10T01:00:00Z");
+        assert!(ops[0].error.is_none());
+        assert_eq!(ops[2].field, "done");
+        m.close();
+        fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[test]
+    fn open_migrates_done_column_for_legacy_db() {
+        let dir = std::env::temp_dir().join(format!("vk-edit-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        // 手工建 M1 旧 schema（无 done 列）
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS mirror_tasks (
+                   id INTEGER PRIMARY KEY,
+                   project_id INTEGER NOT NULL,
+                   title TEXT NOT NULL,
+                   due_date TEXT,
+                   updated TEXT NOT NULL,
+                   fetched_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS mirror_projects (id INTEGER PRIMARY KEY, title TEXT NOT NULL, parent_project_id INTEGER);
+                 CREATE TABLE IF NOT EXISTS mirror_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO mirror_tasks (id, project_id, title, updated, fetched_at) VALUES (42, 3, '旧行', 'u', 'f');",
+            )
+            .unwrap();
+        }
+        let m = Mirror::open(&path).unwrap();
+        let rows = m.view_rows().unwrap();
+        assert_eq!(rows.len(), 1, "存量行必须保留");
+        assert!(!rows[0].done, "迁移列默认 0");
+        assert!(!rows[0].edited);
+        assert!(!rows[0].done_pending);
+        m.close();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn view_rows_overlays_collapsed_edits_and_flags() {
+        let (_d, m) = temp("overlay");
+        m.upsert_tasks(&[TaskRow {
+            id: 5, project_id: 3, title: "A".into(),
+            due_date: Some("2026-12-20T00:00:00+08:00".into()),
+            updated: "u".into(), done: false,
+        }], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", "t1").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"C\"", "t2").unwrap(); // 同字段第二条：取最新
+        m.enqueue_edit(5, "done", Some("false"), "true", "t3").unwrap();
+        let rows = m.view_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "C", "显示值取最新 op");
+        assert_eq!(rows[0].due_date.as_deref(), Some("2026-12-20T00:00:00+08:00"), "其它字段不受 done op 影响");
+        assert!(rows[0].edited);
+        assert!(rows[0].done_pending);
+        m.close();
+        fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[test]
+    fn rebase_updates_old_value_of_remaining_ops() {
+        let (_d, m) = temp("rebase");
+        let a = m.enqueue_edit(5, "title", Some("A"), "\"B\"", "t1").unwrap();
+        let b = m.enqueue_edit(5, "title", Some("A"), "\"C\"", "t2").unwrap();
+        m.rebase_ops(5, "title", "B2");
+        let ops = m.pending_ops().unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].old_value.as_deref(), Some("B2"));
+        assert_eq!(ops[1].old_value.as_deref(), Some("B2"));
+        let _ = (a, b);
+        m.close();
+        fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[test]
+    fn delete_task_with_ops_cleans_both() {
+        let (_d, m) = temp("cleanup");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "t".into(), due_date: None, updated: "u".into(), done: false }], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("t"), "\"x\"", "t1").unwrap();
+        m.delete_task_with_ops(5);
+        assert!(m.pending_ops().unwrap().is_empty());
+        assert!(m.view_rows().unwrap().is_empty());
+        m.close();
+        fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[test]
+    fn task_field_value_reads_mirror_row() {
+        let (_d, m) = temp("fieldval");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "标题".into(), due_date: Some("2026-12-20T00:00:00+08:00".into()), updated: "u".into(), done: false }], "f").unwrap();
+        assert_eq!(m.task_field_value(5, "title"), Some(Some("标题".to_string())));
+        assert_eq!(m.task_field_value(5, "due_date"), Some(Some("2026-12-20T00:00:00+08:00".to_string())));
+        assert_eq!(m.task_field_value(5, "done"), Some(Some("false".to_string())));
+        assert_eq!(m.task_field_value(999, "title"), None);
+        m.close();
+        fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[test]
+    fn delete_ops_and_set_errors_and_pending_ids() {
+        let (_d, m) = temp("opsaux");
+        let a = m.enqueue_edit(5, "title", Some("A"), "\"B\"", "t1").unwrap();
+        let b = m.enqueue_edit(7, "done", Some("false"), "true", "t2").unwrap();
+        m.set_op_errors(&[a], "boom 401");
+        let ops = m.pending_ops().unwrap();
+        assert_eq!(ops[0].error.as_deref(), Some("boom 401"));
+        assert_eq!(m.pending_task_ids(), vec![5, 7]);
+        assert_eq!(m.delete_ops(&[a]), 1);
+        assert_eq!(m.pending_task_ids(), vec![7]);
+        let _ = b;
+        m.close();
+        fs::remove_dir_all(&_d).unwrap();
+    }
+}
+
+// ---------- M2 Task 2 实现: editlog 存储层 ----------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditOp {
+    pub id: i64,
+    pub task_id: i64,
+    pub field: String,
+    pub old_value: Option<String>,
+    pub new_value: String,
+    pub created_at: String,
+    pub error: Option<String>,
+}
+
+// M1 库升级：mirror_tasks 无 done 列时 ALTER（幂等）
+fn migrate_done_column(conn: &Connection) {
+    let has_done = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('mirror_tasks') WHERE name = 'done'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1);
+    if has_done == 0 {
+        let _ = conn.execute("ALTER TABLE mirror_tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0", []);
+    }
+}
+
+impl Mirror {
+    pub fn enqueue_edit(
+        &self,
+        task_id: i64,
+        field: &str,
+        old: Option<&str>,
+        new_json: &str,
+        ts: &str,
+    ) -> rusqlite::Result<i64> {
+        with_conn!(self, conn, {
+            conn.execute(
+                "INSERT INTO editlog (task_id, field, old_value, new_value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![task_id, field, old, new_json, ts],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    pub fn pending_ops(&self) -> rusqlite::Result<Vec<EditOp>> {
+        with_conn!(self, conn, {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, field, old_value, new_value, created_at, error FROM editlog ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(EditOp {
+                        id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        field: r.get(2)?,
+                        old_value: r.get(3)?,
+                        new_value: r.get(4)?,
+                        created_at: r.get(5)?,
+                        error: r.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn pending_ops_for_task(&self, task_id: i64) -> Vec<EditOp> {
+        self.pending_ops()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o.task_id == task_id)
+            .collect()
+    }
+
+    pub fn delete_ops(&self, ids: &[i64]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        with_conn!(self, conn, {
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("DELETE FROM editlog WHERE id IN ({placeholders})");
+            conn.execute(&sql, rusqlite::params_from_iter(ids.iter())).unwrap_or(0)
+        })
+    }
+
+    pub fn set_op_errors(&self, ids: &[i64], error: &str) {
+        if ids.is_empty() {
+            return;
+        }
+        with_conn!(self, conn, {
+            for id in ids {
+                let _ = conn.execute(
+                    "UPDATE editlog SET error = ?1 WHERE id = ?2",
+                    rusqlite::params![error, id],
+                );
+            }
+        })
+    }
+
+    pub fn rebase_ops(&self, task_id: i64, field: &str, new_base: &str) {
+        with_conn!(self, conn, {
+            let _ = conn.execute(
+                "UPDATE editlog SET old_value = ?1 WHERE task_id = ?2 AND field = ?3",
+                rusqlite::params![new_base, task_id, field],
+            );
+        })
+    }
+
+    pub fn delete_task_with_ops(&self, task_id: i64) {
+        with_conn!(self, conn, {
+            let _ = conn.execute("DELETE FROM editlog WHERE task_id = ?1", [task_id]);
+            let _ = conn.execute("DELETE FROM mirror_tasks WHERE id = ?1", [task_id]);
+        })
+    }
+
+    pub fn pending_task_ids(&self) -> Vec<i64> {
+        with_conn!(self, conn, {
+            let Ok(mut stmt) = conn.prepare("SELECT DISTINCT task_id FROM editlog ORDER BY task_id") else {
+                return vec![];
+            };
+            let Ok(mapped) = stmt.query_map([], |r| r.get(0)) else {
+                return vec![];
+            };
+            mapped.filter_map(|r| r.ok()).collect()
+        })
+    }
+
+    // 编辑录入用：读镜像行现值（base）。done 恒 "false"（只镜像 done=false）。
+    pub fn task_field_value(&self, task_id: i64, field: &str) -> Option<Option<String>> {
+        let field = field.to_string();
+        with_conn!(self, conn, {
+            match field.as_str() {
+                "done" => {
+                    let n: Result<i64, _> = conn.query_row(
+                        "SELECT COUNT(*) FROM mirror_tasks WHERE id = ?1",
+                        [task_id],
+                        |r| r.get(0),
+                    );
+                    match n {
+                        Ok(c) if c > 0 => Some(Some("false".to_string())),
+                        _ => None,
+                    }
+                }
+                "title" | "due_date" => {
+                    let col = if field == "title" { "title" } else { "due_date" };
+                    let sql = format!("SELECT {col} FROM mirror_tasks WHERE id = ?1");
+                    let v: Result<Option<String>, _> =
+                        conn.query_row(&sql, [task_id], |r| r.get(0));
+                    match v {
+                        Ok(val) => Some(val),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            }
+        })
+    }
 }
