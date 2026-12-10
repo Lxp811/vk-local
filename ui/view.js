@@ -29,8 +29,17 @@ const fmtDue = (due) => {
   return k < "1900-01-01" ? "" : k.slice(5); // MM-DD
 };
 
+let renderDeferred = false;
+
 function render() {
   if (!data) return;
+  // I2：标题内联编辑进行中跳过整页重建（后台 mirror-updated/定时轮会销毁输入框，
+  // 丢字或误提交）；编辑结束（保存/取消）恢复 DOM 后由 pull→render 补一次
+  if (document.querySelector(".title-input")) {
+    renderDeferred = true;
+    return;
+  }
+  renderDeferred = false;
   const groups = assembleView(data.tasks, data.pending, new Date());
   const si = $("syncinfo");
   if (data.lastSyncError) {
@@ -200,6 +209,7 @@ function startTitleEdit(span) {
   let closed = false;
   const finish = () => {
     closed = true;
+    span.textContent = old; // 先撤输入框（render 防打断的判据），再走保存/重渲染
   };
   const save = async () => {
     if (closed) return;
@@ -214,6 +224,7 @@ function startTitleEdit(span) {
     render();
   };
   input.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // 中文输入法组字态 Enter＝上屏，不是保存
     if (e.key === "Enter") save();
     else if (e.key === "Escape") cancel();
   });
@@ -225,8 +236,10 @@ function openDuePop(chip) {
   const t = data.tasks.find((x) => x.id === id);
   const pop = $("duePop");
   const inp = $("dueInput");
-  inp.value = t?.dueDate && !t.dueDate.startsWith("0001") ? t.dueDate.slice(0, 10) : "";
+  // 预填用上海日历日（dayKey），与 chip 显示一致（UTC 字符串切前 10 位会差一天）
+  inp.value = t?.dueDate && !t.dueDate.startsWith("0001") ? dayKey(t.dueDate) : "";
   pop.dataset.taskId = String(id);
+  pop.dataset.original = inp.value;
   const r = chip.getBoundingClientRect();
   pop.style.left = `${Math.min(r.left, window.innerWidth - 280)}px`;
   pop.style.top = `${Math.min(r.bottom + 6, window.innerHeight - 60)}px`;
@@ -264,15 +277,26 @@ $("main").addEventListener("change", async (e) => {
   }
 });
 
-$("dueInput").addEventListener("change", async () => {
-  const id = Number($("duePop").dataset.taskId);
+// I3：日期段输入的中间态会触发 change（敲一个数字就存成 0002-…）——只认显式提交
+async function commitDue() {
+  const pop = $("duePop");
+  const id = Number(pop.dataset.taskId);
   const v = $("dueInput").value; // YYYY-MM-DD 或空
+  const orig = pop.dataset.original ?? "";
   hideDuePop();
+  if (v === orig) return; // 未修改（含空＝无日期原样）
   await saveEdit(id, "due_date", v === "" ? null : v);
+}
+$("dueSave").addEventListener("click", commitDue);
+$("dueInput").addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Enter") commitDue();
 });
 $("dueClear").addEventListener("click", async () => {
   const id = Number($("duePop").dataset.taskId);
+  const orig = $("duePop").dataset.original ?? "";
   hideDuePop();
+  if (orig === "") return; // 本来就无日期，清除＝无操作
   await saveEdit(id, "due_date", null);
 });
 $("dueClose").addEventListener("click", hideDuePop);

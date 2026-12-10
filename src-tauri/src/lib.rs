@@ -329,7 +329,7 @@ async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
     let (Some(api), Some(mirror)) = (api, mirror) else { return };
     let now = chrono::Utc::now().timestamp();
     // 失败完全解耦：只记日志，绝不影响录入/补投（spec 反目标）
-    match mirror::sync_once(api.as_ref(), api.as_ref(), mirror.as_ref(), now).await {
+    match mirror::sync_once(api.as_ref(), api.as_ref(), api.as_ref(), mirror.as_ref(), now).await {
         Ok(outcome) => {
             let _ = app.emit("mirror-updated", ()); // push_failed 也发：视图同轮刷新出合并值＋错误行
             eprintln!(
@@ -345,6 +345,9 @@ async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
                 }
                 if outcome.dropped_404 > 0 {
                     boot_log(&d, &format!("mirror dropped {} edit(s) for tasks deleted on server (404)", outcome.dropped_404));
+                }
+                for line in &outcome.drop_details {
+                    boot_log(&d, &format!("mirror edit dropped: {line}"));
                 }
             }
         }

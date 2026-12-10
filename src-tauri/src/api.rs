@@ -694,3 +694,81 @@ impl<V: TaskUpdater + ?Sized> TaskUpdater for Arc<V> {
         V::update_task(self.as_ref(), id, payload)
     }
 }
+
+
+#[cfg(test)]
+mod fix_tests {
+    use super::tests::{ok, Stub};
+    use super::*;
+
+    // ---------- Final review C1 修复：get_task ----------
+
+    #[tokio::test]
+    async fn get_task_parses_row() {
+        let stub = Stub::new(|_m, u, _b| {
+            if u.contains("/api/v1/tasks/42") {
+                ok(r#"{"id":42,"project_id":3,"title":"服务器新标题","due_date":"2026-12-25T00:00:00+08:00","done":true,"updated":"2026-12-10T09:00:00Z"}"#)
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let row = api.get_task(42).await.unwrap();
+        assert_eq!(row.id, 42);
+        assert!(row.done);
+        assert_eq!(row.title, "服务器新标题");
+        let calls = api.http.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "GET");
+        assert_eq!(calls[0].1, "http://x/api/v1/tasks/42");
+    }
+
+    #[tokio::test]
+    async fn get_task_404_maps_to_error() {
+        let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 404, body: String::new() }));
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let err = api.get_task(42).await.unwrap_err();
+        assert_eq!(err.status, 404);
+    }
+}
+
+// ---------- Final review C1: 单任务读取（服务器行缺失时取真相） ----------
+
+impl<T: Transport> VikunjaApi<T> {
+    pub async fn get_task(&self, id: i64) -> Result<TaskRow, ApiError> {
+        let path = format!("/api/v1/tasks/{id}");
+        let resp = self
+            .http
+            .send("GET", &self.url(&path), &self.token, None)
+            .await
+            .map_err(|e| ApiError { status: 0, message: e })?;
+        if !is_success(resp.status) {
+            return Err(friendly_error(resp.status, "GET", &path, &resp.body));
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&resp.body).map_err(|e| ApiError { status: 0, message: e.to_string() })?;
+        Ok(TaskRow {
+            id: v["id"].as_i64().unwrap_or(id),
+            project_id: v["project_id"].as_i64().unwrap_or(0),
+            title: v["title"].as_str().unwrap_or_default().to_string(),
+            due_date: v["due_date"].as_str().map(|s| s.to_string()),
+            updated: v["updated"].as_str().unwrap_or_default().to_string(),
+            done: v["done"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+pub trait TaskFetcher {
+    fn get_task(&self, id: i64) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send;
+}
+
+impl<T: Transport> TaskFetcher for VikunjaApi<T> {
+    fn get_task(&self, id: i64) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send {
+        VikunjaApi::get_task(self, id)
+    }
+}
+
+impl<V: TaskFetcher + ?Sized> TaskFetcher for Arc<V> {
+    fn get_task(&self, id: i64) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send {
+        V::get_task(self.as_ref(), id)
+    }
+}
