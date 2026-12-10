@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS mirror_meta (
 - **增量**：`filter=done = false && updated > {last_inc_sync}` 分页拉取 → UPSERT。updated 过滤语法实现期实测（v2.8 filter 日期比较格式），**退化路径 = 全量拉取**（语法不认就走全量，正确性不受影响）
 - **全量对账**：`filter=done = false` 全量分页 → 与本地镜像 diff（幂等覆盖 + 删除本地多出的行，覆盖「任务被完成/删除后增量拉不到」的缺口）。触发：首启（无镜像时）、每 10 分钟一次兜底
 - 项目清单：`GET /api/v1/projects` 全量覆盖 `mirror_projects`（每轮同步顺带）
-- 同步挂进现有调度器循环（60s）：每次 tick 先跑 outbox 补投（原逻辑不动），再跑 mirror 同步；启动时与录入 sent 后各触发一次
+- 同步引擎独立于补投循环（builder 裁定：补投退避会把 tick 拉长到 10 分钟）：独立 60s 定时任务 ＋ 触发通道（启动、录入 sent 后、save_config 成功、手动刷新）；触发只唤醒，不重置退避
 - **失败完全解耦**：mirror 同步任何错误只更新自身状态（供界面显示「同步失败于 xx:xx」），不影响 outbox 补投、不影响录入返回
 - 记录 `last_sync_ok` + 时间戳（mirror_meta），界面读取
 
