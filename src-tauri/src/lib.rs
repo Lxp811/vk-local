@@ -30,6 +30,7 @@ pub struct App {
     hotkey_ok: bool,
     flushing: AtomicBool,
     trigger_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    last_tray_click: Option<std::time::Instant>,
 }
 
 impl Default for App {
@@ -43,6 +44,7 @@ impl Default for App {
             hotkey_ok: false,
             flushing: AtomicBool::new(false),
             trigger_tx: None,
+            last_tray_click: None,
         }
     }
 }
@@ -111,7 +113,9 @@ fn boot_log(data_dir: &std::path::Path, msg: &str) {
     }
 }
 
-// 首启数据迁移：%APPDATA%\vk-local → %APPDATA%\com.vk.local（绝不丢已入队任务）
+// 首启数据迁移：%APPDATA%\vk-local → %APPDATA%\com.vk.local（绝不丢已入队任务）。
+// 真实库名来自旧 config.outboxDb（本机曾是 outbox2.db，写死 outbox.db 曾漏拷真实队列
+// ——审查 C1）。库三件先拷，config.json 最后拷（兼完成标记：中途被杀下次仍会重跑）。
 fn migrate_legacy(data_dir: &std::path::Path) {
     if data_dir.join("config.json").exists() {
         return; // 新目录已初始化
@@ -122,13 +126,32 @@ fn migrate_legacy(data_dir: &std::path::Path) {
     if !old_dir.exists() {
         return;
     }
-    for name in ["config.json", "outbox.db", "outbox.db-wal", "outbox.db-shm"] {
-        let src = old_dir.join(name);
-        if src.exists() {
-            let _ = std::fs::copy(&src, data_dir.join(name));
+    let legacy_db = std::fs::read_to_string(old_dir.join("config.json"))
+        .ok()
+        .and_then(|s| {
+            serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{FEFF}')).ok()
+        })
+        .and_then(|v| {
+            v.get("outboxDb")
+                .and_then(|d| d.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "outbox.db".to_string());
+    let mut ok = true;
+    for name in [legacy_db.clone(), format!("{legacy_db}-wal"), format!("{legacy_db}-shm")] {
+        let src = old_dir.join(&name);
+        if src.exists() && std::fs::copy(&src, data_dir.join(&name)).is_err() {
+            ok = false;
         }
     }
-    boot_log(data_dir, "legacy data migrated from %APPDATA%\\vk-local");
+    if std::fs::copy(old_dir.join("config.json"), data_dir.join("config.json")).is_err() {
+        ok = false;
+    }
+    if ok {
+        boot_log(data_dir, &format!("legacy data migrated (db: {legacy_db})"));
+    } else {
+        boot_log(data_dir, "legacy migration PARTIAL — 手工核对旧目录！");
+    }
 }
 
 fn rebuild_tray(app: &AppHandle) {
@@ -185,6 +208,18 @@ fn show_settings(app: &AppHandle) {
 
 // ---------- 补投（平移 main.cjs tryFlush） ----------
 
+// flushing 复位守卫：panic 时也能复位（否则补投从此停摆——审查 I2）
+struct FlushingGuard(Arc<SharedApp>);
+impl Drop for FlushingGuard {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .flushing
+            .store(false, Ordering::SeqCst);
+    }
+}
+
 async fn try_flush(app: AppHandle, shared: Arc<SharedApp>) {
     // flushing 标志：并发进入直接跳过（平移 main.cjs 的 flushing 布尔）
     if shared
@@ -196,8 +231,8 @@ async fn try_flush(app: AppHandle, shared: Arc<SharedApp>) {
     {
         return;
     }
+    let _guard = FlushingGuard(shared.clone());
     let result = try_flush_inner(&app, &shared).await;
-    shared.lock().unwrap().flushing.store(false, Ordering::SeqCst);
     let _ = result;
 }
 
@@ -269,7 +304,7 @@ async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, tit
 
     // 锁内只做同步工作：入队 + 克隆 Arc，await 在锁外（平移 main.cjs quick-add handler）
     let (ob, api, project_id, id, queue_after) = {
-        let mut st = shared.lock().unwrap();
+        let st = shared.lock().unwrap();
         let Some(ob) = st.outbox.as_ref() else {
             return Ok(CaptureResult { mode: "error".into(), task_id: None, queue: None, error: Some("outbox 未初始化".into()) });
         };
@@ -326,12 +361,35 @@ fn counts(shared: tauri::State<'_, Arc<SharedApp>>) -> outbox::Counts {
         .unwrap_or(outbox::Counts { queue: 0, sent: 0, failed: 0 })
 }
 
+// 配置就绪后的运行期初始化（审查 I1）：开库、补注册热键。setup 与 save_config 共用，
+// 保证「首启无 token → 设置保存成功」后录入/补投立即可用，无需重启。
+fn ensure_runtime_ready(
+    handle: &AppHandle,
+    shared: &Arc<SharedApp>,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    let mut st = shared.lock().unwrap();
+    let Some(cfg) = st.config.clone() else {
+        return Ok(());
+    };
+    if cfg.token.is_some() && st.outbox.is_none() {
+        let db_name = cfg.outbox_db.clone().unwrap_or_else(|| "outbox.db".into());
+        let ob = Outbox::open(&data_dir.join(db_name)).map_err(|e| e.to_string())?;
+        st.outbox = Some(Arc::new(ob));
+    }
+    if st.api.is_some() && !st.hotkey_ok {
+        let registered = handle.global_shortcut().register("alt+shift+v").is_ok();
+        st.hotkey_ok = registered;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn save_config(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, patch: serde_json::Map<String, serde_json::Value>) -> Result<SaveResult, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let pairs: Vec<(String, serde_json::Value)> = patch.into_iter().collect();
     let merged = config::save(&data_dir, &pairs);
-    let (api, _has_token, default_title) = {
+    let (api, default_title) = {
         let mut st = shared.lock().unwrap();
         st.config = Some(merged.clone());
         st.project_id = None;
@@ -341,12 +399,13 @@ async fn save_config(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, p
             Arc::new(VikunjaApi::new(&merged.base_url, merged.token.as_ref().unwrap(), ReqwestTransport::new()))
         });
         st.api = api.clone();
-        (api, has_token, merged.default_project_title.clone())
+        (api, merged.default_project_title.clone())
     };
     match api {
         None => Ok(SaveResult { ok: false, project_id: None, error: Some("未设置令牌".into()) }),
         Some(api) => match api.resolve_default_project(&default_title).await {
             Ok(pid) => {
+                ensure_runtime_ready(&app, shared.inner(), &data_dir)?;
                 shared.lock().unwrap().project_id = Some(pid);
                 if let Some(tx) = shared.lock().unwrap().trigger_tx.clone() {
                     let _ = tx.send(());
@@ -411,8 +470,23 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
+                    // 双击会产生两次 Up → 两次 toggle 窗口闪现即隐（审查 I5）：400ms 内的第二次点击忽略
                     if let tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, button_state: tauri::tray::MouseButtonState::Up, .. } = event {
-                        toggle_quickadd(tray.app_handle());
+                        let app = tray.app_handle();
+                        let state = app.state::<Arc<SharedApp>>();
+                        let now = std::time::Instant::now();
+                        let skip = {
+                            let mut st = state.lock().unwrap();
+                            let skip = st
+                                .last_tray_click
+                                .map(|t| now.duration_since(t).as_millis() < 400)
+                                .unwrap_or(false);
+                            st.last_tray_click = Some(now);
+                            skip
+                        };
+                        if !skip {
+                            toggle_quickadd(app);
+                        }
                     }
                 })
                 .build(&handle)?;
@@ -421,6 +495,9 @@ pub fn run() {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             shared.lock().unwrap().trigger_tx = Some(tx);
             handle.manage(shared.clone());
+
+            // 调度器无条件启动（审查 I1：无 token 会话 save_config 后也要有循环在跑）
+            tauri::async_runtime::spawn(scheduler(handle.clone(), shared.clone(), rx));
 
             let has_api = shared.lock().unwrap().api.is_some();
             if has_api {
@@ -435,7 +512,6 @@ pub fn run() {
                 }
                 rebuild_tray(&handle);
                 boot_log(&data_dir, "M4: outbox+api ready, hotkey registered");
-                tauri::async_runtime::spawn(scheduler(handle.clone(), shared.clone(), rx));
                 tauri::async_runtime::spawn(try_flush(handle, shared));
             } else {
                 rebuild_tray(&handle);
@@ -451,7 +527,52 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
+            // 拦截关闭：窗口销毁后托盘入口静默失效、两窗全销毁会退出应用（审查 C2）
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "quickadd" || window.label() == "settings" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::*;
+
+    // 审查 C1：真实库名来自旧 config.outboxDb（本机为 outbox2.db），不能写死 outbox.db
+    #[test]
+    fn migrate_copies_db_named_by_legacy_config() {
+        let root =
+            std::env::temp_dir().join(format!("vk-mig-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("vk-local");
+        let new = root.join("com.vk.local");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(
+            old.join("config.json"),
+            "{\"outboxDb\":\"custom.db\",\"token\":\"t\"}",
+        )
+        .unwrap();
+        std::fs::write(old.join("custom.db"), "REAL-DATA").unwrap();
+        std::fs::write(old.join("outbox.db"), "STALE").unwrap();
+
+        migrate_legacy(&new);
+
+        assert_eq!(
+            std::fs::read(new.join("custom.db")).unwrap(),
+            b"REAL-DATA",
+            "config.outboxDb 指定的库必须被拷"
+        );
+        assert!(
+            !new.join("outbox.db").exists(),
+            "写死的 outbox.db 不该被拷（旧名可能只是残留）"
+        );
+        assert!(new.join("config.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

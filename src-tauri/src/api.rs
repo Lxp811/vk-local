@@ -44,7 +44,9 @@ pub fn friendly_error(status: u16, method: &str, path: &str, detail: &str) -> Ap
     let message = if detail.is_empty() {
         message
     } else {
-        format!("{message}：{}", &detail[..detail.len().min(200)])
+        // 按字符截断（字节切片会切进多字节字符 panic——审查 I2）
+        let head: String = detail.chars().take(200).collect();
+        format!("{message}：{head}")
     };
     ApiError { status, message }
 }
@@ -281,6 +283,15 @@ mod tests {
             .to_string()
             .contains("Vikunja 请求失败 PUT /api/v1/projects/1/tasks -> 500"));
         assert!(err.to_string().contains("boom detail"));
+    }
+
+    // 审查 I2：错误体按字节截断会切进多字节字符 panic（panic=abort 下等于进程死亡）
+    #[test]
+    fn friendly_error_handles_multibyte_detail_without_panic() {
+        let e = friendly_error(500, "PUT", "/x", &"错".repeat(200));
+        assert!(e.message.contains("Vikunja 请求失败"));
+        let e2 = friendly_error(500, "PUT", "/x", &"a".repeat(500));
+        assert!(e2.message.chars().count() > 200);
     }
 
     #[tokio::test]

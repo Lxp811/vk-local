@@ -2,7 +2,7 @@
 // （后面保持原状，下轮从头重试——失败的排在前，顺序语义不破坏）。任何 api 错误都
 // 转成 failed 标记，不向外抛。async：reqwest 是异步 API（见 ledger Task 4 裁定）。
 
-use crate::api::{ApiError, TaskCreator};
+use crate::api::TaskCreator;
 use crate::outbox::Outbox;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +38,7 @@ pub async fn flush_once(outbox: &Outbox, api: &impl TaskCreator, project_id: i64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::ApiError;
     use crate::outbox::Outbox;
     use std::fs;
     use std::path::PathBuf;

@@ -24,7 +24,7 @@
 | 重复投递 | M0 接受极端情况重投一条（服务器入库但响应丢失），不去重 |
 | 快捷键 | 固定 `Alt+Shift+V`（M0 不做自定义） |
 | **禁止事项** | **禁止用 Syncthing 同步任何 SQLite 文件**：运行中库文件同步 = 损坏/冲突副本/数据分裂（三次论证过，见设计文档与对话记录）。本地↔服务器只走 REST API |
-| 打包 | M0 用 `pnpm start` 日常跑；稳定后 electron-builder |
+| 打包 | 日常跑：托盘常驻的 `src-tauri\target\debug\vk-local.exe`（或 `pnpm dev`）；安装包 `pnpm dist`（tauri build → NSIS） |
 
 ## 环境事实
 
@@ -34,13 +34,13 @@
 | 网络 | 依赖 Tailscale（公司→家当前 relay nue ~340ms；直连未建立）；**离线是常态输入** |
 | Vikunja 版本 | v2.8.0，镜像固定 `vikunja/vikunja:v2.8.0`，端口只绑 Tailscale IP |
 | CORS | 已实测放行桌面应用来源 `http://127.0.0.1:45735`（v2.8 默认即含） |
-| API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/vk-local/config.json`，**不入 git** |
+| API 令牌 | 30 天有效，在 Vikunja 设置→API 令牌 创建；配置存 `%APPDATA%/com.vk.local/config.json`（2026-12-09 Tauri 版首启自动从旧 `%APPDATA%/vk-local` 迁移），**不入 git** |
 | 账号 | 用户 2026-12-03 注册的唯一账号 |
 | 项目位置 | 2026-12-09 迁至 `E:\001_program_code\000_personal\002_Vikunja`（robocopy 复制，git 历史完整，无空格路径）。**迁出原因**：旧树 `E:\001_program_code\258_Ai_work` 带可继承低完整性标签（见坑账），本项目从此树普通权限启动会静默秒退；新树经实测无标签、普通权限写 %APPDATA% 正常。**旧项目目录与 C 盘 dev-sync 残留（%LOCALAPPDATA%\vk-local-run）已于同日删除**（删前核验：git 干净、HEAD 为新树祖先、零未迁移文件）；旧树根及其标签未动（该树非本项目管辖，DSH 已于 2026-12-09 退出本项目）。迁移后需 `pnpm install --ignore-scripts` 补完安装（junction 重建＋.bin shims；直接 pnpm install 会被 better-sqlite3 gyp 失败中断，见坑账） |
 | 开发/调试（Tauri 版） | `pnpm dev`（= tauri dev，需 cargo 在 PATH）；debug exe 直跑：`src-tauri\target\debug\vk-local.exe`。前端资源在编译期嵌入（`ui/` 改动要重新 `cargo build` 才生效）。launch.json 仅存 node 测试入口＋tauri dev 运行项（Electron 的 app-debug 配方随 Electron 退役）。**改 Rust 代码先杀 vk-local 进程再 build**（exe 被占用 → os error 5）。旧 Electron 排障知识（electron.CMD/.bin shims/install.js/ELECTRON_MIRROR）见 git 历史与坑账 |
 | Rust 工具链（2026-12-09 装） | rustup 装在 `%USERPROFILE%\.cargo`（rustc/cargo 1.100.1，stable-msvc）；rustup 与 crates 均走镜像（rustup 时设 `RUSTUP_DIST_SERVER=https://rsproxy.cn`，`~/.cargo/config.toml` 里 crates.io 换 rsproxy-sparse）。**VS 18 Enterprise 的 MSVC rustc 认得**（vswhere 带 `VC.Tools` 过滤可查；node-gyp 认不出是它自己老）。crates.io API 国内不通，查版本用 rsproxy sparse 索引 `https://rsproxy.cn/index/<前2>/<次2>/<crate名>` |
 | spike-tauri/ | ADR-0001 的 Tauri 验证骨架（gitignore 不入库），包含 rusqlite 探针＋托盘/热键/失焦隐藏全套。**运行时独占 `Alt+Shift+V`**，与 vk-local 不能并跑；M3/M5 主观测试完托盘菜单退出即可 |
-| 调试日志 | 根目录 `*.txt`、`*.log` 一律不入库（.gitignore 通配），探针输出（如 bootlog.txt）留磁盘即可 |
+| 调试日志 | 应用 bootlog 在 `%APPDATA%/com.vk.local/bootlog.txt`（M2 setup→M3 config→M4 ready 三步）；仓库根 `*.txt`、`*.log` 一律不入库（.gitignore 通配），历史探针输出留磁盘即可 |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
 

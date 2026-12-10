@@ -108,6 +108,24 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // 审查 I6 补测（回归钉，原 JS 用例「只改 token 不丢 baseUrl」的平移）
+    #[test]
+    fn save_patch_keeps_existing_keys() {
+        let dir = temp_dir("merge");
+        fs::write(
+            dir.join(FILE),
+            "{\"baseUrl\":\"http://keep\",\"token\":\"old\"}",
+        )
+        .unwrap();
+        let c = save(&dir, &[("token".into(), serde_json::json!("new"))]);
+        assert_eq!(c.token.as_deref(), Some("new"));
+        let raw = fs::read_to_string(dir.join(FILE)).unwrap();
+        let back: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back["baseUrl"], "http://keep");
+        assert_eq!(back["token"], "new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn load_missing_file_returns_none() {
         let dir = temp_dir("none");

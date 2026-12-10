@@ -26,5 +26,6 @@ chrono = "0.4"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# 不用 panic=abort：残余 panic 只死当前任务（补投循环可重启恢复），
+# 进程与托盘存活（F7 永不退出进程——审查 I2）
 strip = true
