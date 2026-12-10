@@ -47,6 +47,7 @@ pub struct ViewRow {
     pub due_date: Option<String>,
     pub project_title: Option<String>,
     pub done: bool,
+    pub updated: String,
     pub edited: bool,
     pub done_pending: bool,
 }
@@ -205,7 +206,7 @@ impl Mirror {
     fn view_rows_base(&self) -> rusqlite::Result<Vec<ViewRow>> {
         with_conn!(self, conn, {
             let mut stmt = conn.prepare(
-                "SELECT t.id, t.project_id, t.title, t.due_date, p.title, t.done
+                "SELECT t.id, t.project_id, t.title, t.due_date, p.title, t.done, t.updated
                  FROM mirror_tasks t LEFT JOIN mirror_projects p ON p.id = t.project_id",
             )?;
             let rows = stmt
@@ -217,6 +218,7 @@ impl Mirror {
                         due_date: r.get(3)?,
                         project_title: r.get(4)?,
                         done: r.get::<_, i64>(5)? != 0,
+                        updated: r.get(6)?,
                         edited: false,
                         done_pending: false,
                     })
@@ -356,23 +358,42 @@ pub struct SyncOutcome {
     pub mode: &'static str,
     pub upserted: usize,
     pub deleted: usize,
+    pub pushed: usize,
+    pub push_failed: Option<String>,
+    pub dropped_conflicts: usize,
 }
 
-pub async fn sync_once<T: crate::api::Transport>(
+pub async fn sync_once<T: crate::api::Transport, U: crate::api::TaskUpdater>(
     api: &crate::api::VikunjaApi<T>,
+    updater: &U,
     mirror: &Mirror,
     now_unix: i64,
 ) -> Result<SyncOutcome, String> {
-    let result = sync_inner(api, mirror, now_unix).await;
-    // 失败/成功状态落 meta（界面 stale 分支与「更新于」的数据源——审查 I5）
+    let result = sync_inner(api, updater, mirror, now_unix).await;
+    // 失败/成功状态落 meta（界面 stale 分支与「更新于」的数据源——审查 I5）；
+    // M2：拉取成功但推送失败时错误也可见（builder check Q2 契约）
     match &result {
-        Ok(_) => mirror.meta_set("last_sync_error", ""),
+        Ok(o) => mirror.meta_set("last_sync_error", o.push_failed.as_deref().unwrap_or("")),
         Err(e) => mirror.meta_set("last_sync_error", e),
     }
     result
 }
 
-async fn sync_inner<T: crate::api::Transport>(
+async fn sync_inner<T: crate::api::Transport, U: crate::api::TaskUpdater>(
+    api: &crate::api::VikunjaApi<T>,
+    updater: &U,
+    mirror: &Mirror,
+    now_unix: i64,
+) -> Result<SyncOutcome, String> {
+    let pending = mirror.pending_ops().map_err(|e| e.to_string())?;
+    if pending.is_empty() {
+        return m1_sync_inner(api, mirror, now_unix).await;
+    }
+    m2_sync_pending(api, updater, mirror, pending, now_unix).await
+}
+
+// M1 原路径（无编辑推送）：增量优先、退化全量
+async fn m1_sync_inner<T: crate::api::Transport>(
     api: &crate::api::VikunjaApi<T>,
     mirror: &Mirror,
     now_unix: i64,
@@ -397,7 +418,7 @@ async fn sync_inner<T: crate::api::Transport>(
             Ok(rows) => {
                 mirror.upsert_tasks(&rows, &fetched_at).map_err(|e| e.to_string())?;
                 mirror.meta_set("last_inc_sync", &now_unix.to_string());
-                return Ok(SyncOutcome { mode: "inc", upserted: rows.len(), deleted: 0 });
+                return Ok(SyncOutcome { mode: "inc", upserted: rows.len(), deleted: 0, pushed: 0, push_failed: None, dropped_conflicts: 0 });
             }
             Err(e) => {
                 // 仅服务器明确拒绝（4xx，非鉴权）才粘住；传输/鉴权/5xx 只当轮退化（审查 I2）
@@ -420,7 +441,7 @@ async fn sync_inner<T: crate::api::Transport>(
     mirror.meta_set("last_full_sync", &now_unix.to_string());
     mirror.meta_set("last_inc_sync", &now_unix.to_string());
     let _ = fell_back;
-    Ok(SyncOutcome { mode: "full", upserted: rows.len(), deleted })
+    Ok(SyncOutcome { mode: "full", upserted: rows.len(), deleted, pushed: 0, push_failed: None, dropped_conflicts: 0 })
 }
 
 const NOW_EPOCH_FALLBACK: &str = "0";
@@ -514,7 +535,7 @@ mod sync_tests {
             }
         });
         let api = VikunjaApi::new("http://x", "t", stub);
-        let out = sync_once(&api, &m, NOW).await.unwrap();
+        let out = sync_once(&api, &api, &m, NOW).await.unwrap();
         assert_eq!(out.mode, "full");
         assert_eq!(out.upserted, 2);
         assert_eq!(out.deleted, 1); // 多余行被对账删除
@@ -549,7 +570,7 @@ mod sync_tests {
             }
         });
         let api = VikunjaApi::new("http://x", "t", stub);
-        let out = sync_once(&api, &m, NOW).await.unwrap();
+        let out = sync_once(&api, &api, &m, NOW).await.unwrap();
         assert_eq!(out.mode, "full");
         for u in api.http.calls.lock().unwrap().iter() {
             assert!(!u.contains("updated"), "inc_supported=0 时不得构造增量 filter");
@@ -583,7 +604,7 @@ mod sync_tests {
             }
         });
         let api = VikunjaApi::new("http://x", "t", stub);
-        let out = sync_once(&api, &m, NOW).await.unwrap();
+        let out = sync_once(&api, &api, &m, NOW).await.unwrap();
         assert_eq!(out.mode, "full"); // 兜底走全量
         // inc_supported 粘性断言由 sync_fix_tests 接管（AtomicBool 替代 meta 键）
         assert_eq!(m.meta_get("last_full_sync").as_deref(), Some(&NOW.to_string()[..]));
@@ -675,7 +696,7 @@ mod sync_fix_tests {
         });
         let api = VikunjaApi::new("http://x", "t", stub);
         for round in 1..=3 {
-            let out = sync_once(&api, &m, NOW + round).await.unwrap();
+            let out = sync_once(&api, &api, &m, NOW + round).await.unwrap();
             assert_eq!(out.mode, "full", "第 {round} 轮应走全量");
         }
         let inc_attempts = api
@@ -721,9 +742,9 @@ mod sync_fix_tests {
             }
         });
         let api = VikunjaApi::new("http://x", "t", stub);
-        let out1 = sync_once(&api, &m, NOW).await.unwrap();
+        let out1 = sync_once(&api, &api, &m, NOW).await.unwrap();
         assert_eq!(out1.mode, "full"); // 当轮退化
-        let out2 = sync_once(&api, &m, NOW + 1).await.unwrap();
+        let out2 = sync_once(&api, &api, &m, NOW + 1).await.unwrap();
         let _ = out2;
         let inc_attempts = api
             .http
@@ -767,13 +788,13 @@ mod sync_fix_tests {
                 }
             });
             let api = VikunjaApi::new("http://x", "t", stub);
-            let r1 = sync_once(&api, &m, NOW).await;
+            let r1 = sync_once(&api, &api, &m, NOW).await;
             assert!(r1.is_err());
             let err = m.meta_get("last_sync_error").unwrap_or_default();
             assert!(!err.is_empty(), "失败必须写 last_sync_error");
             // 恢复
             *routes_failed.lock().unwrap() = false;
-            let r2 = sync_once(&api, &m, NOW + 1).await;
+            let r2 = sync_once(&api, &api, &m, NOW + 1).await;
             assert!(r2.is_ok());
             assert!(
                 m.meta_get("last_sync_error").map(|v| v.is_empty()).unwrap_or(true),
@@ -1287,18 +1308,20 @@ pub fn merge_field(
     let Some(s) = server_now else {
         return MergeVerdict::Keep;
     };
-    let eq = if field == "due_date" {
+    // new_value 是 JSON 编码：统一解码到裸值空间再与服务器值比较
+    let new_decoded = json_str_or_none(new);
+    let eq_base = if field == "due_date" {
         norm_due(base) == norm_due(Some(s))
     } else {
         base == Some(s)
     };
-    if eq {
+    if eq_base {
         return MergeVerdict::Keep; // 远端没动 → 推本地
     }
     let s_eq_new = if field == "due_date" {
-        norm_due(Some(s)) == norm_due(json_str_or_none(new).as_deref())
+        norm_due(Some(s)) == norm_due(new_decoded.as_deref())
     } else {
-        s == new
+        new_decoded.as_deref() == Some(s)
     };
     if s_eq_new {
         return MergeVerdict::Drop; // 远端已收敛
@@ -1317,4 +1340,582 @@ fn json_str_or_none(json: &str) -> Option<String> {
         Ok(v) => v.as_str().map(|s| s.to_string()).or(Some(json.to_string())),
         Err(_) => Some(json.to_string()),
     }
+}
+
+// ---------- M2 Task 4: 推送引擎 ----------
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+    use crate::api::{ApiError, Resp, TaskRow, Transport, VikunjaApi};
+    use std::sync::Mutex as StdMutex;
+
+    const SERVER_UPDATED: i64 = 1_796_886_000; // 2026-12-10T07:00:00Z
+    const NOW: i64 = SERVER_UPDATED + 600;
+
+    struct MiniStub {
+        routes: Box<dyn Fn(&str) -> Option<Result<String, u16>> + Send + Sync>,
+        calls: StdMutex<Vec<String>>,
+    }
+    impl MiniStub {
+        fn new(routes: impl Fn(&str) -> Option<Result<String, u16>> + Send + Sync + 'static) -> Self {
+            MiniStub { routes: Box::new(routes), calls: StdMutex::new(vec![]) }
+        }
+    }
+    impl Transport for MiniStub {
+        async fn send(
+            &self,
+            _method: &str,
+            url: &str,
+            _token: &str,
+            _body: Option<String>,
+        ) -> Result<Resp, String> {
+            self.calls.lock().unwrap().push(url.to_string());
+            match (self.routes)(url) {
+                Some(Ok(body)) => Ok(Resp { status: 200, body }),
+                Some(Err(0)) => Err("transport down".to_string()),
+                Some(Err(code)) => Ok(Resp { status: code, body: String::new() }),
+                None => Ok(Resp { status: 404, body: String::new() }),
+            }
+        }
+    }
+
+    struct StubUpdater {
+        behavior: Box<dyn Fn(i64, String) -> Result<TaskRow, ApiError> + Send + Sync>,
+        calls: StdMutex<Vec<(String, String)>>, // (path, body)
+    }
+    impl StubUpdater {
+        fn ok_all() -> Self {
+            StubUpdater {
+                behavior: Box::new(|id, _| Ok(row_resp(id, false))),
+                calls: StdMutex::new(vec![]),
+            }
+        }
+        fn custom(b: impl Fn(i64, String) -> Result<TaskRow, ApiError> + Send + Sync + 'static) -> Self {
+            StubUpdater { behavior: Box::new(b), calls: StdMutex::new(vec![]) }
+        }
+    }
+    impl crate::api::TaskUpdater for StubUpdater {
+        fn update_task(
+            &self,
+            id: i64,
+            payload: &serde_json::Value,
+        ) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send {
+            self.calls.lock().unwrap().push((format!("/api/v1/tasks/{id}"), payload.to_string()));
+            std::future::ready((self.behavior)(id, payload.to_string()))
+        }
+    }
+
+    fn row_resp(id: i64, done: bool) -> TaskRow {
+        TaskRow {
+            id,
+            project_id: 3,
+            title: format!("t{id}"),
+            due_date: Some("0001-01-01T00:00:00Z".to_string()),
+            updated: "2026-12-10T08:00:00Z".to_string(),
+            done,
+        }
+    }
+
+    fn tasks_body(rows: &[TaskRow]) -> String {
+        let items: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"{{"id":{},"project_id":{},"title":"{}","due_date":{},"updated":"{}","done":{}}}"#,
+                    r.id,
+                    r.project_id,
+                    r.title,
+                    match &r.due_date { Some(d) => format!("\"{d}\""), None => "null".to_string() },
+                    r.updated,
+                    r.done
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    fn tr(id: i64, title: &str, updated: &str, done: bool) -> TaskRow {
+        TaskRow {
+            id,
+            project_id: 3,
+            title: title.to_string(),
+            due_date: Some("0001-01-01T00:00:00Z".to_string()),
+            updated: updated.to_string(),
+            done,
+        }
+    }
+
+    fn iso(ts: i64) -> String {
+        chrono::DateTime::from_timestamp(ts, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn stub_routes(full_rows: Vec<TaskRow>) -> MiniStub {
+        MiniStub::new(move |u| {
+            if u.contains("/api/v1/tasks") {
+                if u.contains("page=1") {
+                    Some(Ok(tasks_body(&full_rows)))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            } else if u.contains("/api/v1/projects") {
+                if u.contains("page=1") {
+                    Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            } else {
+                None
+            }
+        })
+    }
+
+    fn temp(tag: &str) -> (std::path::PathBuf, Mirror) {
+        let dir =
+            std::env::temp_dir().join(format!("vk-push-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = Mirror::open(&dir.join("outbox.db")).unwrap();
+        (dir, m)
+    }
+
+    fn op(task: i64, field: &str, old: Option<&str>, new: &str, ts_unix: i64) -> EditOp {
+        EditOp {
+            id: 0,
+            task_id: task,
+            field: field.to_string(),
+            old_value: old.map(|s| s.to_string()),
+            new_value: new.to_string(),
+            created_at: iso(ts_unix),
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_ops_force_full_pull() {
+        let (_d, m) = temp("forcefull");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        m.meta_set("last_full_sync", &(NOW - 60).to_string()); // fresh → M1 会走增量
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let upd = StubUpdater::ok_all();
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        for u in api.http.calls.lock().unwrap().iter() {
+            if u.contains("/api/v1/tasks") {
+                assert!(!u.contains("updated"), "有 pending op 必须全量：URL 不得含 updated 过滤（{u}）");
+            }
+        }
+        assert_eq!(upd.calls.lock().unwrap().len(), 1, "推送发生");
+        let _ = out;
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_success_updates_row_deletes_ops() {
+        let (_d, m) = temp("pushok");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let upd = StubUpdater::custom(|id, _b| {
+            Ok(TaskRow { title: "B".into(), ..row_resp(id, false) })
+        });
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        let calls = upd.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/api/v1/tasks/5");
+        assert_eq!(calls[0].1, r#"{"title":"B"}"#);
+        assert_eq!(out.pushed, 1);
+        assert!(out.push_failed.is_none());
+        assert!(m.pending_ops().unwrap().is_empty(), "成功后 op 删除");
+        let rows = m.view_rows().unwrap();
+        assert_eq!(rows[0].title, "B", "镜像行用响应体更新");
+        assert_eq!(rows[0].updated, "2026-12-10T08:00:00Z");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn conflict_server_newer_drops_without_post() {
+        let (_d, m) = temp("srvwin");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        // 本地 op 早于服务器 updated
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(SERVER_UPDATED - 3600)).unwrap();
+        let upd = StubUpdater::ok_all();
+        let stub = stub_routes(vec![tr(5, "C", "2026-12-10T07:00:00Z", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        assert_eq!(upd.calls.lock().unwrap().len(), 0, "服务器胜不推送");
+        assert!(m.pending_ops().unwrap().is_empty(), "败局 op 删除");
+        assert_eq!(out.dropped_conflicts, 1);
+        assert_eq!(m.view_rows().unwrap()[0].title, "C", "显示服务器值");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn conflict_local_newer_pushes() {
+        let (_d, m) = temp("locwin");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(SERVER_UPDATED + 3600)).unwrap();
+        let upd = StubUpdater::custom(|id, _b| Ok(TaskRow { title: "B".into(), ..row_resp(id, false) }));
+        let stub = stub_routes(vec![tr(5, "C", "2026-12-10T07:00:00Z", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        assert_eq!(upd.calls.lock().unwrap().len(), 1, "本地胜推送");
+        assert_eq!(out.pushed, 1);
+        assert_eq!(m.view_rows().unwrap()[0].title, "B");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn converged_field_dropped_no_post() {
+        let (_d, m) = temp("conv");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let upd = StubUpdater::ok_all();
+        let stub = stub_routes(vec![tr(5, "B", "2026-12-10T07:00:00Z", false)]); // 服务器已同值
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        assert_eq!(upd.calls.lock().unwrap().len(), 0);
+        assert!(m.pending_ops().unwrap().is_empty());
+        assert_eq!(out.pushed, 0);
+        assert_eq!(out.dropped_conflicts, 0, "收敛不是冲突");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_404_drops_ops_and_row() {
+        let (_d, m) = temp("gone404");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let upd = StubUpdater::custom(|_id, _b| {
+            Err(ApiError { status: 404, message: "not found".into() })
+        });
+        let stub = stub_routes(vec![]); // 服务器已无此任务
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        assert!(m.pending_ops().unwrap().is_empty(), "404 清 op");
+        assert!(m.view_rows().unwrap().is_empty(), "404 清行");
+        assert!(out.push_failed.is_none(), "404 不算失败");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_401_keeps_ops_stops_round() {
+        let (_d, m) = temp("unauth401");
+        m.upsert_tasks(&[tr(5, "A", "old", false), tr(7, "X", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        m.enqueue_edit(7, "title", Some("X"), "\"Y\"", &iso(NOW)).unwrap();
+        let upd = StubUpdater::custom(|_id, _b| {
+            Err(ApiError { status: 401, message: "Vikunja 认证失败：检查 VIKUNJA_API_TOKEN".into() })
+        });
+        let stub = stub_routes(vec![tr(5, "A", "old", false), tr(7, "X", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        assert_eq!(upd.calls.lock().unwrap().len(), 1, "首个失败即停轮");
+        assert_eq!(m.pending_ops().unwrap().len(), 2, "op 保留");
+        assert!(out.push_failed.as_deref().unwrap_or("").contains("认证失败"));
+        let errs = m.pending_ops().unwrap();
+        assert!(errs[0].error.as_deref().unwrap_or("").contains("认证失败"), "错误落 op");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pull_failure_blocks_push() {
+        let (_d, m) = temp("pullfail");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let stub = MiniStub::new(|u| {
+            if u.contains("/api/v1/tasks") {
+                Some(Err(0)) // 传输层错误
+            } else {
+                Some(Ok("[]".to_string()))
+            }
+        });
+        let upd = StubUpdater::ok_all();
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let r = sync_once(&api, &upd, &m, NOW).await;
+        assert!(r.is_err(), "拉取失败 → Err");
+        assert_eq!(upd.calls.lock().unwrap().len(), 0, "绝不盲推");
+        assert_eq!(m.pending_ops().unwrap().len(), 1, "op 原样保留");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_exempts_pending_and_pushed_rows() {
+        let (_d, m) = temp("keep");
+        // X=999：不在拉取结果里、有 op、推送 500 → op 保留 → 行豁免保留
+        m.upsert_tasks(&[tr(999, "X", "old", false), tr(2, "T", "old", false)], "f").unwrap();
+        m.enqueue_edit(999, "title", Some("X"), "\"X2\"", &iso(NOW)).unwrap();
+        // task 2：done op 推送成功 → 响应 done=true → 行保留且 done=1
+        m.enqueue_edit(2, "done", Some("false"), "true", &iso(NOW)).unwrap();
+        let upd = StubUpdater::custom(|id, _b| {
+            if id == 999 {
+                Err(ApiError { status: 500, message: "boom".into() })
+            } else {
+                Ok(row_resp(id, true))
+            }
+        });
+        let stub = stub_routes(vec![tr(2, "T", "old", false), tr(3, "Other", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &m, NOW).await.unwrap();
+        let rows = m.view_rows().unwrap();
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        assert!(ids.contains(&999), "未推 op 行豁免 reconcile");
+        assert!(ids.contains(&2), "推送成功行不被误删");
+        assert!(ids.contains(&3), "本轮拉到的行保留");
+        let t2 = rows.iter().find(|r| r.id == 2).unwrap();
+        assert!(t2.done_pending, "done=true 行显示已完成待同步");
+        assert!(m.pending_ops_for_task(999).len() == 1, "999 的 op 保留");
+        assert!(out.push_failed.is_some());
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_rebases_ops_created_during_flight() {
+        let (_d, m) = temp("rebase");
+        m.upsert_tasks(&[tr(5, "A", "old", false)], "f").unwrap();
+        let op1 = m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        let op2 = m.enqueue_edit(5, "title", Some("A"), "\"C\"", &iso(NOW + 5)).unwrap();
+        let upd = StubUpdater::custom(|id, _b| Ok(TaskRow { title: "B".into(), ..row_resp(id, false) }));
+        let edits = vec![FieldEdit {
+            field: "title".into(),
+            base: Some("A".into()),
+            new: "\"B\"".into(),
+            ts_unix: NOW,
+        }];
+        let n = push_task_ops(&upd, &m, 5, &edits, &[op1]).await.unwrap();
+        assert_eq!(n, 1);
+        let left = m.pending_ops_for_task(5);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, op2, "快照外 op 保留");
+        assert_eq!(left[0].old_value.as_deref(), Some("B"), "rebase 到已推值");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_rereads_pending_before_post() {
+        let (_d, m) = temp("reread");
+        let op1 = m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        m.delete_ops(&[op1]); // 推送前被 discard
+        let upd = StubUpdater::ok_all();
+        let edits = vec![FieldEdit {
+            field: "title".into(),
+            base: Some("A".into()),
+            new: "\"B\"".into(),
+            ts_unix: NOW,
+        }];
+        let n = push_task_ops(&upd, &m, 5, &edits, &[op1]).await.unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(upd.calls.lock().unwrap().len(), 0, "op 已删 → 空载荷不请求");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+}
+
+// ---------- M2 Task 4 实现: 推送引擎 ----------
+
+#[derive(Debug)]
+pub enum PushErr {
+    Gone(String), // 404：任务已删，op 与镜像行清理
+    Retry(String), // 其余失败：op 保留，下轮重试
+}
+
+fn field_value_of(r: &crate::api::TaskRow, field: &str) -> Option<String> {
+    match field {
+        "title" => Some(r.title.clone()),
+        "due_date" => r.due_date.clone(),
+        "done" => Some(if r.done { "true".to_string() } else { "false".to_string() }),
+        _ => None,
+    }
+}
+
+// M2 推送轮：有 pending op → 强制全量拉取（增量水位会漏老远端改动，盲推=覆盖没见过的状态）
+async fn m2_sync_pending<T: crate::api::Transport, U: crate::api::TaskUpdater>(
+    api: &crate::api::VikunjaApi<T>,
+    updater: &U,
+    mirror: &Mirror,
+    pending: Vec<EditOp>,
+    now_unix: i64,
+) -> Result<SyncOutcome, String> {
+    let fetched_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // 1. 全量拉取——先拉后推，拉取失败绝不推送
+    let rows = api.list_tasks("done = false").await.map_err(|e| e.to_string())?;
+    let projects = api.list_projects().await.map_err(|e| e.to_string())?;
+    mirror.upsert_tasks(&rows, &fetched_at).map_err(|e| e.to_string())?;
+    mirror.replace_projects(&projects).map_err(|e| e.to_string())?;
+
+    // 2. 快照 → collapse → merge（丢弃的 op 此处落库删除并留痕）
+    let groups = collapse_ops(&pending);
+    let mut pushed = 0usize;
+    let mut dropped_conflicts = 0usize;
+    let mut push_failed: Option<String> = None;
+    let mut pushed_ids: Vec<i64> = Vec::new();
+
+    for g in groups {
+        let server = rows.iter().find(|r| r.id == g.task_id);
+        let mut kept: Vec<FieldEdit> = Vec::new();
+        for fe in &g.fields {
+            let (server_now, s_updated) = match server {
+                Some(r) => (field_value_of(r, &fe.field), iso_to_unix(&r.updated).unwrap_or(0)),
+                None => (None, 0i64),
+            };
+            match merge_field(&fe.field, fe.base.as_deref(), &fe.new, fe.ts_unix, server_now.as_deref(), s_updated) {
+                MergeVerdict::Keep => kept.push(fe.clone()),
+                MergeVerdict::Drop => {
+                    let ids: Vec<i64> = pending
+                        .iter()
+                        .filter(|o| o.task_id == g.task_id && o.field == fe.field)
+                        .map(|o| o.id)
+                        .collect();
+                    mirror.delete_ops(&ids);
+                    // 区分规则2（收敛，静默丢弃）与规则3（服务器胜，冲突计数＋日志留痕）
+                    let converged = server_now.as_deref() == json_str_or_none(&fe.new).as_deref();
+                    if converged {
+                        eprintln!(
+                            "[vk-local] merge converge: task {} field {} 与服务器同值，丢弃",
+                            g.task_id, fe.field
+                        );
+                    } else {
+                        dropped_conflicts += 1;
+                        eprintln!(
+                            "[vk-local] merge drop: task {} field {} 本地 {} → {} 被服务器值 {} 覆盖（server newer）",
+                            g.task_id,
+                            fe.field,
+                            fe.base.as_deref().unwrap_or("None"),
+                            json_str_or_none(&fe.new).unwrap_or_default(),
+                            server_now.as_deref().unwrap_or("None")
+                        );
+                    }
+                }
+            }
+        }
+        if kept.is_empty() || push_failed.is_some() {
+            continue;
+        }
+        // 3. 推送（快照 op id 限本 task；失败分叉见 push_task_ops）
+        let ids: Vec<i64> = pending.iter().filter(|o| o.task_id == g.task_id).map(|o| o.id).collect();
+        match push_task_ops(updater, mirror, g.task_id, &kept, &ids).await {
+            Ok(n) => {
+                pushed += n;
+                if n > 0 {
+                    pushed_ids.push(g.task_id);
+                }
+            }
+            Err(PushErr::Gone(msg)) => {
+                eprintln!("[vk-local] push 404: task {} 已删除，op 与镜像行清理（{msg}）", g.task_id);
+            }
+            Err(PushErr::Retry(msg)) => {
+                eprintln!("[vk-local] push failed: task {} op 保留下轮重试（{msg}）", g.task_id);
+                if push_failed.is_none() {
+                    push_failed = Some(msg);
+                }
+                break; // 首个失败停轮，剩余 task 下轮重试
+            }
+        }
+    }
+
+    // 4. reconcile：keep = 本轮全量 ∪ 仍有 op 的行 ∪ 本轮推送成功的行
+    let mut keep: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    for id in mirror.pending_task_ids() {
+        if !keep.contains(&id) {
+            keep.push(id);
+        }
+    }
+    for id in pushed_ids {
+        if !keep.contains(&id) {
+            keep.push(id);
+        }
+    }
+    let deleted = mirror.reconcile(&keep).map_err(|e| e.to_string())?;
+    mirror.meta_set("last_full_sync", &now_unix.to_string());
+    mirror.meta_set("last_inc_sync", &now_unix.to_string());
+    Ok(SyncOutcome {
+        mode: "full",
+        upserted: rows.len(),
+        deleted,
+        pushed,
+        push_failed,
+        dropped_conflicts,
+    })
+}
+
+// 推送一个 task 的幸存 op：POST 前重读 pending（并发 discard 生效）→ 成功删快照 op＋rebase＋行更新
+pub async fn push_task_ops<U: crate::api::TaskUpdater>(
+    updater: &U,
+    mirror: &Mirror,
+    task_id: i64,
+    edits: &[FieldEdit],
+    snapshot_ids: &[i64],
+) -> Result<usize, PushErr> {
+    let fresh = mirror.pending_ops_for_task(task_id);
+    let snap_set: std::collections::HashSet<i64> = snapshot_ids.iter().copied().collect();
+    let mut payload = serde_json::Map::new();
+    let mut pushed_fields: Vec<&FieldEdit> = Vec::new();
+    for fe in edits {
+        // 该字段还有任一快照 op 存活才推（期间被 discard 的字段不进载荷）
+        let alive = fresh.iter().any(|o| snap_set.contains(&o.id) && o.field == fe.field);
+        if !alive {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(&fe.new)
+            .unwrap_or(serde_json::Value::String(fe.new.clone()));
+        payload.insert(fe.field.clone(), v);
+        pushed_fields.push(fe);
+    }
+    if payload.is_empty() {
+        return Ok(0);
+    }
+    let snap_alive: Vec<i64> = fresh
+        .iter()
+        .filter(|o| snap_set.contains(&o.id))
+        .map(|o| o.id)
+        .collect();
+    let resp = match updater.update_task(task_id, &serde_json::Value::Object(payload)).await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            if e.status == 404 {
+                mirror.delete_task_with_ops(task_id);
+                return Err(PushErr::Gone(msg));
+            }
+            mirror.set_op_errors(&snap_alive, &msg);
+            return Err(PushErr::Retry(msg));
+        }
+    };
+    // 成功：删快照中仍存 op；快照外同字段 op rebase base=已推值；镜像行用响应体更新
+    mirror.delete_ops(&snap_alive);
+    for fe in &pushed_fields {
+        let new_base = match fe.field.as_str() {
+            "title" => resp.title.clone(),
+            "due_date" => resp
+                .due_date
+                .clone()
+                .unwrap_or_else(|| "0001-01-01T00:00:00Z".to_string()),
+            "done" => {
+                if resp.done {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            _ => continue,
+        };
+        mirror.rebase_ops(task_id, &fe.field, &new_base);
+    }
+    let fetched_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    mirror
+        .upsert_tasks(std::slice::from_ref(&resp), &fetched_at)
+        .map_err(|e| PushErr::Retry(e.to_string()))?;
+    Ok(pushed_fields.len())
 }

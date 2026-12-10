@@ -317,7 +317,7 @@ async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
     let (Some(api), Some(mirror)) = (api, mirror) else { return };
     let now = chrono::Utc::now().timestamp();
     // 失败完全解耦：只记日志，绝不影响录入/补投（spec 反目标）
-    match mirror::sync_once(api.as_ref(), mirror.as_ref(), now).await {
+    match mirror::sync_once(api.as_ref(), api.as_ref(), mirror.as_ref(), now).await {
         Ok(outcome) => {
             let _ = app.emit("mirror-updated", ());
             eprintln!("[vk-local] mirror {}: +{} -{}", outcome.mode, outcome.upserted, outcome.deleted);
