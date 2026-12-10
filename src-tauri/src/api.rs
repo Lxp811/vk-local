@@ -177,13 +177,13 @@ impl Transport for ReqwestTransport {
 mod tests {
     use super::*;
 
-    struct Stub {
+    pub(crate) struct Stub {
         routes: Box<dyn Fn(&str, &str, Option<&str>) -> Option<Resp> + Send + Sync>,
-        calls: std::sync::Mutex<Vec<(String, String, Option<String>, String)>>, // method,url,body,token
+        pub(crate) calls: std::sync::Mutex<Vec<(String, String, Option<String>, String)>>, // method,url,body,token
     }
 
     impl Stub {
-        fn new(routes: impl Fn(&str, &str, Option<&str>) -> Option<Resp> + Send + Sync + 'static) -> Self {
+        pub(crate) fn new(routes: impl Fn(&str, &str, Option<&str>) -> Option<Resp> + Send + Sync + 'static) -> Self {
             Stub { routes: Box::new(routes), calls: std::sync::Mutex::new(vec![]) }
         }
         fn not_found() -> Resp {
@@ -209,7 +209,7 @@ mod tests {
         }
     }
 
-    fn ok(body: &str) -> Option<Resp> {
+    pub(crate) fn ok(body: &str) -> Option<Resp> {
         Some(Resp { status: 200, body: body.to_string() })
     }
 
@@ -301,5 +301,173 @@ mod tests {
         api.resolve_default_project("Inbox/Ideas").await.unwrap();
         let calls = api.http.calls.lock().unwrap();
         assert_eq!(calls[0].1, "http://x/api/v1/projects");
+    }
+}
+
+// ---------- M1: 分页拉取（Task 1） ----------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRow {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub due_date: Option<String>,
+    pub updated: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectRow {
+    pub id: i64,
+    pub title: String,
+    pub parent_project_id: Option<i64>,
+}
+
+// query 值的百分号编码（Transport 只收 URL 字符串；reqwest 编码在 .query() 里用不上）
+fn enc_query(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn fetch_page<T: Transport>(
+    api: &VikunjaApi<T>,
+    path: &str,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    let resp = api
+        .http
+        .send("GET", &api.url(path), &api.token, None)
+        .await
+        .map_err(|e| ApiError { status: 0, message: e })?;
+    if resp.status != 200 {
+        return Err(friendly_error(resp.status, "GET", path, &resp.body));
+    }
+    serde_json::from_str(&resp.body)
+        .map_err(|e| ApiError { status: 0, message: e.to_string() })
+}
+
+impl<T: Transport> VikunjaApi<T> {
+    pub async fn list_tasks(&self, filter: &str) -> Result<Vec<TaskRow>, ApiError> {
+        let mut out = Vec::new();
+        let mut page = 1i64;
+        loop {
+            let path = format!(
+                "/api/v1/tasks?filter={}&page={page}&per_page=50",
+                enc_query(filter)
+            );
+            let arr = fetch_page(self, &path).await?;
+            let n = arr.len();
+            for v in arr {
+                out.push(TaskRow {
+                    id: v["id"].as_i64().unwrap_or(0),
+                    project_id: v["project_id"].as_i64().unwrap_or(0),
+                    title: v["title"].as_str().unwrap_or_default().to_string(),
+                    due_date: v["due_date"].as_str().map(|s| s.to_string()),
+                    updated: v["updated"].as_str().unwrap_or_default().to_string(),
+                });
+            }
+            if n < 50 {
+                break;
+            }
+            page += 1;
+        }
+        Ok(out)
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectRow>, ApiError> {
+        let mut out = Vec::new();
+        let mut page = 1i64;
+        loop {
+            let path = format!("/api/v1/projects?page={page}&per_page=50");
+            let arr = fetch_page(self, &path).await?;
+            let n = arr.len();
+            for v in arr {
+                out.push(ProjectRow {
+                    id: v["id"].as_i64().unwrap_or(0),
+                    title: v["title"].as_str().unwrap_or_default().to_string(),
+                    parent_project_id: v["parent_project_id"].as_i64(),
+                });
+            }
+            if n < 50 {
+                break;
+            }
+            page += 1;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod m1_tests {
+    use super::tests::{ok, Stub};
+    use super::*;
+
+    fn task_json(id: i64, due: &str) -> String {
+        let due_val = if due.is_empty() { "null".to_string() } else { format!(r#""{due}""#) };
+        format!(r#"{{"id":{id},"project_id":3,"title":"t{id}","due_date":{due_val},"updated":"2026-12-09T00:00:00Z"}}"#)
+    }
+
+    fn tasks_page(ids: impl Iterator<Item = i64>, due: &str) -> String {
+        let items: Vec<String> = ids.map(|i| task_json(i, due)).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    fn project_json(id: i64, parent: Option<i64>) -> String {
+        let p = parent.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        format!(r#"{{"id":{id},"title":"p{id}","parent_project_id":{p}}}"#)
+    }
+
+    fn projects_page(count: i64, parent: Option<i64>) -> String {
+        let items: Vec<String> = (1..=count).map(|i| project_json(i, parent)).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    #[tokio::test]
+    async fn list_tasks_paginates_until_short_page() {
+        let stub = Stub::new(move |_m, u, _b| {
+            if u.contains("page=1") {
+                ok(&tasks_page(1..=50, "2026-12-15T00:00:00+08:00"))
+            } else if u.contains("page=2") {
+                ok(&tasks_page(51..=51, ""))
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let rows = api.list_tasks("done = false").await.unwrap();
+        assert_eq!(rows.len(), 51);
+        assert_eq!(rows[0].id, 1);
+        assert_eq!(rows[0].due_date.as_deref(), Some("2026-12-15T00:00:00+08:00"));
+        assert_eq!(rows[50].id, 51);
+        assert!(rows[50].due_date.is_none()); // null → None
+        let calls = api.http.calls.lock().unwrap();
+        assert!(calls[0].1.contains("page=1") && calls[0].1.contains("per_page=50"));
+        assert!(calls[1].1.contains("page=2"));
+        assert!(calls[0].1.contains("filter=done")); // filter 参数在位（URL 编码后）
+    }
+
+    #[tokio::test]
+    async fn list_projects_parses_parent_and_paginates() {
+        let stub = Stub::new(|_m, u, _b| {
+            if u.contains("page=1") {
+                ok(&projects_page(50, Some(2)))
+            } else if u.contains("page=2") {
+                ok(&format!("[{}]", project_json(51, None)))
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let rows = api.list_projects().await.unwrap();
+        assert_eq!(rows.len(), 51);
+        assert_eq!(rows[0].parent_project_id, Some(2)); // 有父
+        assert_eq!(rows[50].parent_project_id, None); // 无父 → None
+        assert_eq!(rows[0].title, "p1");
     }
 }
