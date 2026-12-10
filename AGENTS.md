@@ -50,6 +50,7 @@
 - 列任务 `GET /api/v1/tasks`（v2.8 没有 `/tasks/all`），参数 `filter`（如 `done = false`）、`s`（搜索）、`page`/`per_page=50`；tasks 端点分页正常（超界页返回 `[]`）
 - **列项目 `GET /api/v1/projects` 的虚拟项目 My Open Tasks（id=-2）每页都混入**（2026-12-10 实测 page=2/3 均返回 `[-2]`，空页永不出现）——分页终止必须用「当页不满 per_page」＋按 id 去重，**不能用空页终止**（曾实锤导致翻满 200 页、UNIQUE 炸库、全量同步永失败）
 - `s=` 与 `filter=` 官方明确不能同请求组合
+- **顶级项目 parent_project_id 是 0 而非 null**（GET /projects 实测；树构建 null/0 都视作根）。2026-12-10 QQ 秘书端因只判 null 而解析必 miss → ensure 整棵重建 个人研发/vk-local（重复项目树事故）——vk-local 应用侧无责（从不创建项目），服务器已清理：M2 记录（task 45）移回 id 2/5 老树后删除 id 7/8。秘书修复在 vikunja-pm 4e585eb（isRoot 同时接受 null/0，测试钉住 0 形状）。**NAS 上部署的秘书副本需同步此修复，否则还会复发**
 - **更新任务 `POST /api/v1/tasks/{id}` 部分字段语义（2026-12-10 实测）**：只发 `title`/`done` 各自生效、双字段单请求亦生效；**但省略 `due_date` = 显式清空**（其它字段省略不变）——推送载荷必须带全三字段（镜像行打底＋op 覆盖）。`due_date: null` 清除生效，服务器回显零日期占位；`+08:00` 值会被服务器归一化为 UTC `Z` 存储
 - **服务器时钟略快于本机（2026-12-10 验收实锤）**：本地刚做的编辑在同秒比较中会被判负丢弃——合并引擎带 2s 偏差容忍窗（本地 ts+2s ≥ 服务器 updated 即本地胜）
 - `POST /api/v1/tasks/{不存在id}` → 404；`DELETE /api/v1/tasks/{id}` → 200（客户端 404 = 丢 op 清镜像行并落 bootlog）
