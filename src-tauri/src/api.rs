@@ -3,6 +3,8 @@
 // 以便测试注入 stub；生产实现 ReqwestTransport（15s 超时——网络调用永不无限挂）。
 
 pub const FRIENDLY_401: &str = "Vikunja 认证失败：检查 VIKUNJA_API_TOKEN";
+
+use std::sync::Arc;
 pub const FRIENDLY_403: &str = "Vikunja 拒绝访问：令牌权限不够（需要 tasks/projects 读写）";
 
 #[derive(Debug, Clone)]
@@ -333,6 +335,7 @@ pub struct TaskRow {
     pub title: String,
     pub due_date: Option<String>,
     pub updated: String,
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -390,6 +393,7 @@ impl<T: Transport> VikunjaApi<T> {
                     title: v["title"].as_str().unwrap_or_default().to_string(),
                     due_date: v["due_date"].as_str().map(|s| s.to_string()),
                     updated: v["updated"].as_str().unwrap_or_default().to_string(),
+                    done: v["done"].as_bool().unwrap_or(false),
                 });
             }
             if n == 0 || page >= 200 {
@@ -564,5 +568,129 @@ mod m1_tests {
         assert_eq!(rows[0].parent_project_id, Some(2)); // 有父
         assert_eq!(rows[50].parent_project_id, None); // 无父 → None
         assert_eq!(rows[0].title, "p1");
+    }
+}
+
+// ---------- M2 Task 1: 更新任务端点 ----------
+
+#[cfg(test)]
+mod m2_tests {
+    use super::tests::{ok, Stub};
+    use super::*;
+
+    #[tokio::test]
+    async fn update_task_posts_partial_payload_and_parses_row() {
+        let stub = Stub::new(|_m, _u, _b| {
+            ok(r#"{"id":9,"project_id":3,"title":"B","due_date":"2026-12-20T00:00:00+08:00","done":false,"updated":"2026-12-10T07:00:00Z"}"#)
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let row = api
+            .update_task(9, &serde_json::json!({"title": "B"}))
+            .await
+            .unwrap();
+        assert_eq!(row.id, 9);
+        assert_eq!(row.title, "B");
+        assert_eq!(row.due_date.as_deref(), Some("2026-12-20T00:00:00+08:00"));
+        assert!(!row.done);
+        let calls = api.http.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "http://x/api/v1/tasks/9");
+        let body: serde_json::Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({"title": "B"}));
+    }
+
+    #[tokio::test]
+    async fn update_task_accepts_2xx_and_parses_zero_due() {
+        let stub = Stub::new(|_m, _u, _b| {
+            Some(Resp {
+                status: 201,
+                body: r#"{"id":9,"project_id":3,"title":"x","due_date":"0001-01-01T00:00:00Z","done":true,"updated":"2026-12-10T07:00:00Z"}"#.to_string(),
+            })
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let row = api
+            .update_task(9, &serde_json::json!({"done": true}))
+            .await
+            .unwrap();
+        assert!(row.done);
+        assert_eq!(row.due_date.as_deref(), Some("0001-01-01T00:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn update_task_404_maps_to_api_error() {
+        let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 404, body: String::new() }));
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let err = api
+            .update_task(9, &serde_json::json!({"title": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+    }
+
+    #[tokio::test]
+    async fn update_task_401_message_matches_convention() {
+        let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 401, body: String::new() }));
+        let api = VikunjaApi::new("http://x", "bad", stub);
+        let err = api
+            .update_task(9, &serde_json::json!({"title": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Vikunja 认证失败：检查 VIKUNJA_API_TOKEN");
+    }
+}
+
+// ---------- M2 Task 1: 更新任务端点（POST /api/v1/tasks/{id}，live 已验证部分字段语义） ----------
+
+impl<T: Transport> VikunjaApi<T> {
+    pub async fn update_task(&self, id: i64, payload: &serde_json::Value) -> Result<TaskRow, ApiError> {
+        let path = format!("/api/v1/tasks/{id}");
+        let resp = self
+            .http
+            .send("POST", &self.url(&path), &self.token, Some(payload.to_string()))
+            .await
+            .map_err(|e| ApiError { status: 0, message: e })?;
+        if !is_success(resp.status) {
+            return Err(friendly_error(resp.status, "POST", &path, &resp.body));
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&resp.body).map_err(|e| ApiError { status: 0, message: e.to_string() })?;
+        Ok(TaskRow {
+            id: v["id"].as_i64().unwrap_or(id),
+            project_id: v["project_id"].as_i64().unwrap_or(0),
+            title: v["title"].as_str().unwrap_or_default().to_string(),
+            due_date: v["due_date"].as_str().map(|s| s.to_string()),
+            updated: v["updated"].as_str().unwrap_or_default().to_string(),
+            done: v["done"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+// 推送引擎对 api 的最小依赖面（stub 测试实现它；模式同 TaskCreator）
+pub trait TaskUpdater {
+    fn update_task(
+        &self,
+        id: i64,
+        payload: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send;
+}
+
+impl<T: Transport> TaskUpdater for VikunjaApi<T> {
+    fn update_task(
+        &self,
+        id: i64,
+        payload: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send {
+        // 显式调用固有方法，避免与 trait 同名方法歧义
+        VikunjaApi::update_task(self, id, payload)
+    }
+}
+
+impl<V: TaskUpdater + ?Sized> TaskUpdater for Arc<V> {
+    fn update_task(
+        &self,
+        id: i64,
+        payload: &serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send {
+        V::update_task(self.as_ref(), id, payload)
     }
 }

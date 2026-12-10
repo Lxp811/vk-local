@@ -10,3 +10,5 @@ spike-tauri/
 
 src-tauri/target/
 src-tauri/gen/schemas/
+.superpowers/
+.claude/settings.local.json

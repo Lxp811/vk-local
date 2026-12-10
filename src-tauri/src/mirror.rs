@@ -195,6 +195,7 @@ mod tests {
             title: title.to_string(),
             due_date: None,
             updated: "2026-12-09T00:00:00Z".into(),
+            done: false,
         }
     }
 
@@ -434,7 +435,7 @@ mod sync_tests {
     async fn first_sync_full_with_reconcile_and_projects() {
         let (_dir, m) = temp("full");
         // 预置一行多余任务——全量对账必须删掉它
-        m.upsert_tasks(&[TaskRow { id: 999, project_id: 3, title: "多余".into(), due_date: None, updated: "x".into() }], "x").unwrap();
+        m.upsert_tasks(&[TaskRow { id: 999, project_id: 3, title: "多余".into(), due_date: None, updated: "x".into(), done: false }], "x").unwrap();
         let stub = ApiStub::new(|u| {
             if u.contains("/api/v1/tasks") {
                 if u.contains("page=1") {
