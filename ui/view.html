@@ -5,6 +5,8 @@
     <title>vk-local 任务</title>
     <style>
       * { box-sizing: border-box; }
+      /* hidden 属性必须可见地生效：#duePop 的 display:flex 会压过 UA 的 [hidden] 样式 */
+      [hidden] { display: none !important; }
       body {
         font: 14px "Microsoft YaHei", system-ui, sans-serif;
         margin: 0;
