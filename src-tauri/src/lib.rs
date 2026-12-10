@@ -457,9 +457,12 @@ pub fn run() {
                 }
             }
 
-            // 托盘：始终创建（图标用应用默认图标；资源打包 assets/ 留 parity 清单核对）
+            // 托盘：始终创建，图标沿用 Electron 时代的 assets/tray.png（编译期嵌入）
             use tauri::tray::TrayIconBuilder;
-            let icon = handle.default_window_icon().expect("default icon").clone();
+            const TRAY_PNG: &[u8] = include_bytes!("../../assets/tray.png");
+            let icon = tauri::image::Image::from_bytes(TRAY_PNG)
+                .map_err(|e| format!("tray icon: {e}"))?
+                .to_owned();
             TrayIconBuilder::with_id("main")
                 .icon(icon)
                 .tooltip("vk-local")
