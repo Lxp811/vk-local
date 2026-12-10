@@ -1,6 +1,6 @@
-// M1 查看窗：只读。invoke view_data / refresh_mirror，listen mirror-updated。
-// 分组语义在 grouping.mjs（可 node 测试），这里只渲染。
-import { assembleView, dayKey } from "./grouping.mjs";
+// M2 查看窗：可编辑。invoke view_data / edit_task / discard_edits / refresh_mirror，listen mirror-updated。
+// 分组与排序语义在 grouping.mjs（可 node 测试），这里只渲染与交互。
+import { assembleView, dayKey, sortDueTitle } from "./grouping.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -33,7 +33,10 @@ function render() {
   if (!data) return;
   const groups = assembleView(data.tasks, data.pending, new Date());
   const si = $("syncinfo");
-  if (data.lastSyncOk) {
+  if (data.lastSyncError) {
+    si.textContent = `推送未完成 · ${data.lastSyncError}`;
+    si.className = "stale";
+  } else if (data.lastSyncOk) {
     si.textContent = `镜像更新于 ${fmtTime(data.lastSyncAt)}`;
     si.className = "";
   } else {
@@ -50,11 +53,38 @@ function render() {
   $("refresh").textContent = syncing ? "同步中…" : "刷新";
 }
 
+// ---------- 任务条目（两视图共用） ----------
+
+function renderTaskItem(t, showProject) {
+  // outbox 待投行（M1 语义）：无编辑控件
+  if (t.pending) {
+    return `<div class="item pending-item">${esc(t.title)}<span class="meta">⏳ 待同步 · 记于 ${fmtTime(unixFromIso(t.createdAt))}</span></div>`;
+  }
+  const metaParts = [];
+  if (showProject && t.projectTitle) metaParts.push(esc(t.projectTitle));
+  const done = t.done || t.donePending;
+  const doneChk = `<input type="checkbox" class="done-chk" data-id="${t.id}" ${done ? "checked" : ""} title="完成 / 取消完成">`;
+  const due = t.dueDate ? fmtDue(t.dueDate) : "";
+  const dueChip = `<a href="#" class="due-chip" data-id="${t.id}">${due ? "📅 " + due : "＋到期日"}</a>`;
+  const badge = t.edited ? ` <span class="pending-badge">⏳</span>` : "";
+  const discard = t.edited
+    ? ` <a href="#" class="discard-link" data-id="${t.id}">放弃本地修改</a>`
+    : "";
+  const meta = `<span class="meta">${metaParts.join(" · ")}${metaParts.length ? " · " : ""}${dueChip}</span>`;
+  return `<div class="item ${t.donePending ? "done-pending-item" : ""}">${doneChk}<span class="task-title" data-id="${t.id}" title="点击编辑标题">${esc(t.title)}</span>${meta}${badge}${discard}</div>`;
+}
+
+function unixFromIso(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? 0 : Math.floor(d.getTime() / 1000);
+}
+
 function renderTime(groups) {
   $("timeView").style.display = "block";
   $("projView").style.display = "none";
   const labels = {
     pending: "待同步",
+    done: "已完成（待同步）",
     overdue: "逾期",
     today: "今天",
     tomorrow: "明天",
@@ -62,24 +92,14 @@ function renderTime(groups) {
     none: "无日期",
   };
   let html = "";
-  for (const key of ["pending", "overdue", "today", "tomorrow", "later", "none"]) {
+  for (const key of ["pending", "done", "overdue", "today", "tomorrow", "later", "none"]) {
     const items = groups[key];
     if (!items.length) continue;
     html += `<div class="group ${key}"><h3>${labels[key]} ${items.length}</h3>`;
-    for (const t of items) {
-      const meta = t.pending
-        ? `⏳ 待同步 · 记于 ${fmtTime(unixFromIso(t.createdAt))}`
-        : `${esc(t.projectTitle || "")}${t.dueDate ? ` · ${fmtDue(t.dueDate)}` : ""}`;
-      html += `<div class="item ${t.pending ? "pending-item" : ""}">${esc(t.title)}<span class="meta">${meta}</span></div>`;
-    }
+    for (const t of items) html += renderTaskItem(t, true);
     html += `</div>`;
   }
   $("timeView").innerHTML = html || `<div class="empty-hint">镜像为空，点「刷新」同步</div>`;
-}
-
-function unixFromIso(iso) {
-  const d = new Date(iso);
-  return isNaN(d) ? 0 : Math.floor(d.getTime() / 1000);
 }
 
 // ---------- 按项目视图 ----------
@@ -143,19 +163,122 @@ function renderProject() {
     return;
   }
   const proj = data.projects.find((p) => p.id === selectedProject);
-  const tasks = aggregateTasks(selectedProject);
+  const tasks = aggregateTasks(selectedProject).slice().sort(sortDueTitle);
   box.innerHTML =
     `<div class="group"><h3>${esc(proj?.title || "")} ${tasks.length}</h3>` +
-    (tasks.length
-      ? tasks
-          .map(
-            (t) =>
-              `<div class="item">${esc(t.title)}${t.dueDate ? `<span class="meta">${fmtDue(t.dueDate)}</span>` : ""}</div>`
-          )
-          .join("")
-      : `<div class="empty-hint">无未完成任务</div>`) +
+    (tasks.length ? tasks.map((t) => renderTaskItem(t, false)).join("") : `<div class="empty-hint">无未完成任务</div>`) +
     `</div>`;
 }
+
+// ---------- 编辑交互 ----------
+
+async function saveEdit(taskId, field, value) {
+  try {
+    await invoke("edit_task", { taskId, field, value });
+  } catch (e) {
+    alertEditError(e);
+  }
+  await pull(); // op 已入队 → view_data 立即反映 overlay（本地即时反馈）
+}
+
+function alertEditError(e) {
+  // 校验失败回显给用户（如空白标题、非法日期）
+  window.alert?.(String(e));
+}
+
+function startTitleEdit(span) {
+  if (span.querySelector("input")) return;
+  const id = Number(span.dataset.id);
+  const old = span.textContent;
+  const input = document.createElement("input");
+  input.className = "title-input";
+  input.value = old;
+  span.textContent = "";
+  span.appendChild(input);
+  input.focus();
+  input.select();
+  let closed = false;
+  const finish = () => {
+    closed = true;
+  };
+  const save = async () => {
+    if (closed) return;
+    finish();
+    const v = input.value.trim();
+    if (v && v !== old) await saveEdit(id, "title", v);
+    else render();
+  };
+  const cancel = () => {
+    if (closed) return;
+    finish();
+    render();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") save();
+    else if (e.key === "Escape") cancel();
+  });
+  input.addEventListener("blur", save);
+}
+
+function openDuePop(chip) {
+  const id = Number(chip.dataset.id);
+  const t = data.tasks.find((x) => x.id === id);
+  const pop = $("duePop");
+  const inp = $("dueInput");
+  inp.value = t?.dueDate && !t.dueDate.startsWith("0001") ? t.dueDate.slice(0, 10) : "";
+  pop.dataset.taskId = String(id);
+  const r = chip.getBoundingClientRect();
+  pop.style.left = `${Math.min(r.left, window.innerWidth - 280)}px`;
+  pop.style.top = `${Math.min(r.bottom + 6, window.innerHeight - 60)}px`;
+  pop.hidden = false;
+  inp.focus();
+}
+
+function hideDuePop() {
+  $("duePop").hidden = true;
+}
+
+$("main").addEventListener("click", (e) => {
+  if (e.target.closest(".done-chk")) return; // change 事件处理
+  const chip = e.target.closest(".due-chip");
+  if (chip) {
+    e.preventDefault();
+    openDuePop(chip);
+    return;
+  }
+  const dis = e.target.closest(".discard-link");
+  if (dis) {
+    e.preventDefault();
+    const id = Number(dis.dataset.id);
+    invoke("discard_edits", { taskId: id }).then(() => pull());
+    return;
+  }
+  const title = e.target.closest(".task-title");
+  if (title) startTitleEdit(title);
+});
+
+$("main").addEventListener("change", async (e) => {
+  if (e.target.classList.contains("done-chk")) {
+    const id = Number(e.target.dataset.id);
+    await saveEdit(id, "done", e.target.checked);
+  }
+});
+
+$("dueInput").addEventListener("change", async () => {
+  const id = Number($("duePop").dataset.taskId);
+  const v = $("dueInput").value; // YYYY-MM-DD 或空
+  hideDuePop();
+  await saveEdit(id, "due_date", v === "" ? null : v);
+});
+$("dueClear").addEventListener("click", async () => {
+  const id = Number($("duePop").dataset.taskId);
+  hideDuePop();
+  await saveEdit(id, "due_date", null);
+});
+$("dueClose").addEventListener("click", hideDuePop);
+document.addEventListener("mousedown", (e) => {
+  if (!e.target.closest("#duePop") && !e.target.closest(".due-chip")) hideDuePop();
+});
 
 // ---------- 装配 ----------
 

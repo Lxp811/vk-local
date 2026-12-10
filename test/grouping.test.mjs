@@ -77,3 +77,62 @@ test("pending 与镜像是两个 id 空间：同 id 数值互不相干，镜像�
   assert.deepEqual(v.pending.map((t) => t.title), ["本地队列第5行"]);
   assert.deepEqual(v.none.map((t) => t.title), ["服务器任务#5"]); // 旧实现误去重吞掉
 });
+
+// ---------- M2 Task 6: 排序与已完成组 ----------
+
+test("today_group_sorts_by_due_then_title", () => {
+  const now = new Date("2026-12-10T04:00:00Z");
+  const mirror = [
+    { id: 2, title: "乙", dueDate: "2026-12-10T00:00:00+08:00" },
+    { id: 1, title: "甲", dueDate: "2026-12-10T00:00:00+08:00" },
+    { id: 3, title: "逾期件", dueDate: "2026-12-01T00:00:00+08:00" },
+  ];
+  const v = assembleView(mirror, [], now);
+  // 同一时间组内 due 必同日历日 → 可观察的是 title 平决（zh 拼音序）
+  assert.deepEqual(v.today.map((t) => t.id), [1, 2]);
+  assert.deepEqual(v.overdue.map((t) => t.id), [3], "过期日正确落逾期组");
+});
+
+test("none_group_sorts_by_title", () => {
+  const now = new Date("2026-12-10T04:00:00Z");
+  // 拼音序：啊 a < 吧 ba < 擦 ca（zh locale 确定序）
+  const mirror = [
+    { id: 1, title: "擦", dueDate: null },
+    { id: 2, title: "啊", dueDate: "0001-01-01T00:00:00Z" },
+    { id: 3, title: "吧", dueDate: null },
+  ];
+  const v = assembleView(mirror, [], now);
+  assert.deepEqual(v.none.map((t) => t.id), [2, 3, 1], "无日期组按 title（零日期同组）");
+});
+
+test("done_pending_tasks_form_done_group_after_pending", () => {
+  const now = new Date("2026-12-10T04:00:00Z");
+  const mirror = [
+    { id: 5, title: "已完成件", dueDate: "2026-12-10T00:00:00+08:00", donePending: true },
+    { id: 6, title: "正常件", dueDate: "2026-12-10T00:00:00+08:00" },
+  ];
+  const v = assembleView(mirror, [], now);
+  assert.deepEqual(v.done.map((t) => t.id), [5], "donePending 独立成组");
+  assert.deepEqual(v.today.map((t) => t.id), [6], "不重复出现在 due 组");
+  assert.equal(v.done[0].donePending, true);
+});
+
+test("edited_tasks_stay_in_due_groups", () => {
+  const now = new Date("2026-12-10T04:00:00Z");
+  const mirror = [
+    { id: 7, title: "改过标题的", dueDate: "2026-12-10T00:00:00+08:00", edited: true },
+  ];
+  const v = assembleView(mirror, [], now);
+  assert.deepEqual(v.today.map((t) => t.id), [7], "edited 仍按 due 落组");
+  assert.equal(v.today[0].edited, true, "标记透传");
+});
+
+test("pending_group_sorted_by_created_at", () => {
+  const now = new Date("2026-12-10T04:00:00Z");
+  const pending = [
+    { id: "o2", title: "晚记的", createdAt: "2026-12-10T06:00:00Z" },
+    { id: "o1", title: "早记的", createdAt: "2026-12-10T05:00:00Z" },
+  ];
+  const v = assembleView([], pending, now);
+  assert.deepEqual(v.pending.map((t) => t.id), ["o1", "o2"]);
+});

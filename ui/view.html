@@ -56,9 +56,28 @@
       .group.overdue h3 { color: #e07a7a; }
       .group.today h3 { color: #7ee787; }
       .group.pending h3 { color: #e0a24a; }
-      .item { padding: 5px 2px; line-height: 1.5; }
-      .item .meta { color: #8a8f98; font-size: 12px; margin-left: 8px; }
+      .group.done h3 { color: #6b7280; }
+      .item { padding: 5px 2px; line-height: 1.5; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+      .item .meta { color: #8a8f98; font-size: 12px; }
       .item.pending-item .meta { color: #e0a24a; }
+      .item.done-pending-item { opacity: 0.55; }
+      .done-chk { accent-color: #4a72d6; transform: translateY(1px); }
+      .task-title { cursor: text; }
+      .title-input {
+        font: inherit;
+        background: #1a1f29;
+        color: #e8eaf0;
+        border: 1px solid #4a72d6;
+        border-radius: 4px;
+        padding: 1px 6px;
+        width: 70%;
+        min-width: 200px;
+      }
+      .due-chip { color: #9fb3d9; font-size: 12px; text-decoration: none; border-bottom: 1px dashed #39415a; }
+      .due-chip:hover { color: #e8eaf0; }
+      .pending-badge { font-size: 12px; }
+      .discard-link { color: #8a6d3b; font-size: 12px; text-decoration: none; }
+      .discard-link:hover { color: #e0a24a; }
       .tree-node { padding: 2px 0 2px 0; }
       .tree-label {
         padding: 4px 10px;
@@ -72,8 +91,40 @@
       .tree-children { padding-left: 16px; }
       .count { color: #6b7280; font-size: 12px; }
       .empty-hint { color: #6b7280; padding: 20px 0; text-align: center; }
+      #duePop {
+        position: fixed;
+        z-index: 10;
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        background: #232a38;
+        border: 1px solid #39415a;
+        border-radius: 8px;
+        padding: 8px 10px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      }
+      #duePop input[type="date"] {
+        font: inherit;
+        background: #1a1f29;
+        color: #e8eaf0;
+        border: 1px solid #39415a;
+        border-radius: 4px;
+        padding: 2px 6px;
+        color-scheme: dark;
+      }
+      #duePop button {
+        font: inherit;
+        font-size: 12px;
+        padding: 3px 8px;
+        background: #2a3140;
+        color: #e8eaf0;
+        border: 1px solid #39415a;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      #duePop button:hover { background: #35406a; }
     </style>
-    <script type="module" src="/view.js"></script>
+    <script type="module" src="./view.js"></script>
   </head>
   <body>
     <div id="bar">
@@ -88,6 +139,11 @@
         <div id="projTree"></div>
         <div id="projTasks"></div>
       </div>
+    </div>
+    <div id="duePop" hidden>
+      <input type="date" id="dueInput" />
+      <button id="dueClear">清除</button>
+      <button id="dueClose">取消</button>
     </div>
   </body>
 </html>
