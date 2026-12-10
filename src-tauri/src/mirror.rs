@@ -220,7 +220,7 @@ impl Mirror {
                         done: r.get::<_, i64>(5)? != 0,
                         updated: r.get(6)?,
                         edited: false,
-                        done_pending: false,
+                        done_pending: r.get::<_, i64>(5)? != 0, // 行 done=1（推送完成待 reconcile）同显已完成待同步
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
