@@ -22,6 +22,15 @@
         "resizable": false
       },
       {
+        "label": "view",
+        "title": "vk-local 任务",
+        "url": "view.html",
+        "width": 720,
+        "height": 560,
+        "visible": false,
+        "resizable": true
+      },
+      {
         "label": "settings",
         "title": "vk-local 设置",
         "url": "settings.html",

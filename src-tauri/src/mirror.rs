@@ -49,6 +49,12 @@ macro_rules! with_conn {
     }};
 }
 
+pub struct ProjectInfo {
+    pub id: i64,
+    pub title: String,
+    pub parent_project_id: Option<i64>,
+}
+
 impl Mirror {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -120,6 +126,18 @@ impl Mirror {
                 "INSERT INTO mirror_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
                 rusqlite::params![key, value],
             );
+        })
+    }
+
+    pub fn projects(&self) -> rusqlite::Result<Vec<ProjectInfo>> {
+        with_conn!(self, conn, {
+            let mut stmt = conn.prepare("SELECT id, title, parent_project_id FROM mirror_projects")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(ProjectInfo { id: r.get(0)?, title: r.get(1)?, parent_project_id: r.get(2)? })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 

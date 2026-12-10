@@ -15,7 +15,8 @@ use outbox::Outbox;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager};
+use mirror::Mirror;
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 const HOTKEY_LABEL: &str = "Alt+Shift+V";
@@ -31,6 +32,8 @@ pub struct App {
     hotkey_ok: bool,
     flushing: AtomicBool,
     trigger_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    mirror: Option<Arc<Mirror>>,
+    mirror_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     last_tray_click: Option<std::time::Instant>,
 }
 
@@ -45,6 +48,8 @@ impl Default for App {
             hotkey_ok: false,
             flushing: AtomicBool::new(false),
             trigger_tx: None,
+            mirror: None,
+            mirror_tx: None,
             last_tray_click: None,
         }
     }
@@ -178,11 +183,12 @@ fn rebuild_tray(app: &AppHandle) {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     let toggle = MenuItem::with_id(app, "toggle", &toggle_label, true, None::<&str>).unwrap();
     let pending = MenuItem::with_id(app, "pending", &pending_text, false, None::<&str>).unwrap();
+    let view_item = MenuItem::with_id(app, "view", "查看任务…", true, None::<&str>).unwrap();
     let settings = MenuItem::with_id(app, "settings", "设置…", true, None::<&str>).unwrap();
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>).unwrap();
     let menu = Menu::with_items(
         app,
-        &[&toggle, &pending, &PredefinedMenuItem::separator(app).unwrap(), &settings, &PredefinedMenuItem::separator(app).unwrap(), &quit],
+        &[&toggle, &pending, &PredefinedMenuItem::separator(app).unwrap(), &view_item, &settings, &PredefinedMenuItem::separator(app).unwrap(), &quit],
     )
     .unwrap();
     let _ = tray.set_menu(Some(menu));
@@ -197,6 +203,13 @@ fn toggle_quickadd(app: &AppHandle) {
             let _ = w.show();
             let _ = w.set_focus();
         }
+    }
+}
+
+fn show_view(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("view") {
+        let _ = w.show();
+        let _ = w.set_focus();
     }
 }
 
@@ -292,6 +305,41 @@ async fn scheduler(app: AppHandle, shared: Arc<SharedApp>, mut rx: tokio::sync::
     }
 }
 
+// ---------- M1 镜像同步（独立于补投循环） ----------
+
+async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
+    let (api, mirror) = {
+        let st = shared.lock().unwrap();
+        (st.api.clone(), st.mirror.clone())
+    };
+    let (Some(api), Some(mirror)) = (api, mirror) else { return };
+    let now = chrono::Utc::now().timestamp();
+    // 失败完全解耦：只记日志，绝不影响录入/补投（spec 反目标）
+    match mirror::sync_once(api.as_ref(), mirror.as_ref(), now).await {
+        Ok(outcome) => {
+            let _ = app.emit("mirror-updated", ());
+            eprintln!("[vk-local] mirror {}: +{} -{}", outcome.mode, outcome.upserted, outcome.deleted);
+        }
+        Err(e) => eprintln!("[vk-local] mirror sync failed: {e}"),
+    }
+}
+
+async fn mirror_scheduler(app: AppHandle, shared: Arc<SharedApp>, mut rx: tokio::sync::mpsc::UnboundedReceiver<()>) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            _ = rx.recv() => {}
+        }
+        sync_mirror(&app, &shared).await;
+    }
+}
+
+fn trigger_mirror(shared: &Arc<SharedApp>) {
+    if let Some(tx) = shared.lock().unwrap().mirror_tx.clone() {
+        let _ = tx.send(());
+    }
+}
+
 // ---------- IPC 命令（返回形状见 Global Constraints） ----------
 
 #[tauri::command]
@@ -331,6 +379,9 @@ async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, tit
         result.queue = Some(ob.counts().queue); // 以最终状态为准（直投失败已 markFailed）
     }
     rebuild_tray(&app);
+    if result.mode == "sent" {
+        trigger_mirror(&shared); // 录入成功即保鲜镜像（V8 无缝隙的秒级窗口）
+    }
     if project_id.is_none() {
         // 无 projectId → 触发补投（平移 main.cjs：if (!projectId) tryFlush()）
         let (h, s) = (app.clone(), shared.inner().clone());
@@ -349,6 +400,48 @@ fn get_config(shared: tauri::State<'_, Arc<SharedApp>>) -> ConfigView {
         default_project_title: c.default_project_title,
         has_token: c.token.is_some(),
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewData {
+    pub tasks: Vec<serde_json::Value>,
+    pub pending: Vec<serde_json::Value>,
+    pub projects: Vec<serde_json::Value>,
+    pub last_sync_ok: bool,
+    pub last_sync_at: Option<String>,
+}
+
+#[tauri::command]
+fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
+    let st = shared.lock().unwrap();
+    let (Some(outbox), Some(mirror)) = (st.outbox.as_ref(), st.mirror.as_ref()) else {
+        return ViewData { tasks: vec![], pending: vec![], projects: vec![], last_sync_ok: false, last_sync_at: None };
+    };
+    let tasks = mirror
+        .view_rows()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| serde_json::json!({"id": r.id, "title": r.title, "dueDate": r.due_date, "projectId": r.project_id, "projectTitle": r.project_title}))
+        .collect();
+    let pending = outbox
+        .queue()
+        .iter()
+        .map(|r| serde_json::json!({"id": r.id, "title": r.title, "createdAt": r.created_at}))
+        .collect();
+    let projects = mirror
+        .projects()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| serde_json::json!({"id": p.id, "title": p.title, "parentId": p.parent_project_id}))
+        .collect();
+    let last_sync_at = mirror.meta_get("last_full_sync").or_else(|| mirror.meta_get("last_inc_sync"));
+    ViewData { tasks, pending, projects, last_sync_ok: last_sync_at.is_some(), last_sync_at }
+}
+
+#[tauri::command]
+fn refresh_mirror(shared: tauri::State<'_, Arc<SharedApp>>) {
+    trigger_mirror(&shared);
 }
 
 #[tauri::command]
@@ -375,8 +468,13 @@ fn ensure_runtime_ready(
     };
     if cfg.token.is_some() && st.outbox.is_none() {
         let db_name = cfg.outbox_db.clone().unwrap_or_else(|| "outbox.db".into());
-        let ob = Outbox::open(&data_dir.join(db_name)).map_err(|e| e.to_string())?;
+        let ob = Outbox::open(&data_dir.join(&db_name)).map_err(|e| e.to_string())?;
         st.outbox = Some(Arc::new(ob));
+    }
+    if cfg.token.is_some() && st.mirror.is_none() {
+        let db_name = cfg.outbox_db.clone().unwrap_or_else(|| "outbox.db".into());
+        let m = Mirror::open(&data_dir.join(&db_name)).map_err(|e| e.to_string())?;
+        st.mirror = Some(Arc::new(m));
     }
     if st.api.is_some() && !st.hotkey_ok {
         let registered = handle.global_shortcut().register("alt+shift+v").is_ok();
@@ -411,6 +509,7 @@ async fn save_config(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, p
                 if let Some(tx) = shared.lock().unwrap().trigger_tx.clone() {
                     let _ = tx.send(());
                 }
+                trigger_mirror(&shared);
                 rebuild_tray(&app);
                 Ok(SaveResult { ok: true, project_id: Some(pid), error: None })
             }
@@ -439,7 +538,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![quick_add, get_config, save_config, counts])
+        .invoke_handler(tauri::generate_handler![quick_add, get_config, save_config, counts, view_data, refresh_mirror])
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = handle.path().app_data_dir()?;
@@ -453,7 +552,8 @@ pub fn run() {
             if let Some(c) = &cfg {
                 if c.token.is_some() {
                     let db_name = c.outbox_db.clone().unwrap_or_else(|| "outbox.db".into());
-                    st.outbox = Some(Arc::new(Outbox::open(&data_dir.join(db_name)).map_err(|e| format!("{e}"))?));
+                    st.outbox = Some(Arc::new(Outbox::open(&data_dir.join(&db_name)).map_err(|e| format!("{e}"))?));
+                    st.mirror = Some(Arc::new(Mirror::open(&data_dir.join(&db_name)).map_err(|e| format!("{e}"))?));
                     st.api = Some(Arc::new(VikunjaApi::new(&c.base_url, c.token.as_ref().unwrap(), ReqwestTransport::new())));
                 }
             }
@@ -469,6 +569,7 @@ pub fn run() {
                 .tooltip("vk-local")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => toggle_quickadd(app),
+                    "view" => show_view(app),
                     "settings" => show_settings(app),
                     "quit" => app.exit(0),
                     _ => {}
@@ -502,6 +603,10 @@ pub fn run() {
 
             // 调度器无条件启动（审查 I1：无 token 会话 save_config 后也要有循环在跑）
             tauri::async_runtime::spawn(scheduler(handle.clone(), shared.clone(), rx));
+            // M1 镜像调度：独立 60s 定时 + 触发通道（与补投退避解耦）
+            let (mtx, mrx) = tokio::sync::mpsc::unbounded_channel();
+            shared.lock().unwrap().mirror_tx = Some(mtx);
+            tauri::async_runtime::spawn(mirror_scheduler(handle.clone(), shared.clone(), mrx));
 
             let has_api = shared.lock().unwrap().api.is_some();
             if has_api {
@@ -516,7 +621,8 @@ pub fn run() {
                 }
                 rebuild_tray(&handle);
                 boot_log(&data_dir, "M4: outbox+api ready, hotkey registered");
-                tauri::async_runtime::spawn(try_flush(handle, shared));
+                tauri::async_runtime::spawn(try_flush(handle.clone(), shared.clone()));
+                trigger_mirror(&shared); // 启动即保鲜
             } else {
                 rebuild_tray(&handle);
                 boot_log(&data_dir, "M4: no token → open settings");

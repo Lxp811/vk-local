@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "vk-local 窗口默认能力",
-  "windows": ["quickadd", "settings"],
+  "windows": ["quickadd", "settings", "view"],
   "permissions": [
     "core:default",
     "core:window:allow-hide"
