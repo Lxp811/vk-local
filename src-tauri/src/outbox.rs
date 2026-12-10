@@ -135,8 +135,14 @@ impl Outbox {
     }
 
     pub fn close(&self) {
-        // 真正关连接释放 SQLite 文件句柄（OS error 32 的教训）；与 JS 版 close() 语义一致
-        *self.conn.lock().unwrap() = None;
+        // 真正关连接释放 SQLite 文件句柄（OS error 32 的教训）；与 JS 版 close() 语义一致。
+        // 显式 TRUNCATE checkpoint（退出路径 app.exit(0) 不跑 Drop——M1 遗留修复）；二次 close 幂等
+        if let Ok(guard) = self.conn.lock() {
+            if let Some(conn) = guard.as_ref() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+        }
+        *self.conn.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
@@ -227,5 +233,37 @@ mod tests {
         assert_eq!(q[0].title, "持久化");
         ob2.close();
         fs::remove_dir_all(&_dir).unwrap();
+    }
+}
+
+// ---------- M2 Task 5: 退出 checkpoint WAL ----------
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn close_checkpoints_wal_and_data_survives() {
+        let dir = std::env::temp_dir().join(format!("vk-close-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        let ob = Outbox::open(&path).unwrap();
+        ob.enqueue("checkpoint 数据");
+        ob.close();
+        // WAL 被 TRUNCATE：文件不存在或 0 字节
+        let wal = dir.join("outbox.db-wal");
+        let wal_size = fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_size == 0, "close 后 -wal 必须清空（实际 {wal_size} 字节）");
+        // 数据完好
+        let ob2 = Outbox::open(&path).unwrap();
+        let q = ob2.queue();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].title, "checkpoint 数据");
+        ob2.close();
+        // 二次 close 幂等不 panic
+        ob2.close();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

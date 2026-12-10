@@ -319,8 +319,19 @@ async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
     // 失败完全解耦：只记日志，绝不影响录入/补投（spec 反目标）
     match mirror::sync_once(api.as_ref(), api.as_ref(), mirror.as_ref(), now).await {
         Ok(outcome) => {
-            let _ = app.emit("mirror-updated", ());
-            eprintln!("[vk-local] mirror {}: +{} -{}", outcome.mode, outcome.upserted, outcome.deleted);
+            let _ = app.emit("mirror-updated", ()); // push_failed 也发：视图同轮刷新出合并值＋错误行
+            eprintln!(
+                "[vk-local] mirror {}: +{} -{} push={} drop={}",
+                outcome.mode, outcome.upserted, outcome.deleted, outcome.pushed, outcome.dropped_conflicts
+            );
+            if let Ok(d) = app.path().app_data_dir() {
+                if let Some(pf) = &outcome.push_failed {
+                    boot_log(&d, &format!("mirror push failed: {pf}"));
+                }
+                if outcome.dropped_conflicts > 0 {
+                    boot_log(&d, &format!("mirror dropped {} conflicting edit(s) (server newer)", outcome.dropped_conflicts));
+                }
+            }
         }
         Err(e) => {
             eprintln!("[vk-local] mirror sync failed: {e}");
@@ -417,19 +428,20 @@ pub struct ViewData {
     pub projects: Vec<serde_json::Value>,
     pub last_sync_ok: bool,
     pub last_sync_at: Option<String>,
+    pub last_sync_error: Option<String>,
 }
 
 #[tauri::command]
 fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
     let st = shared.lock().unwrap();
     let (Some(outbox), Some(mirror)) = (st.outbox.as_ref(), st.mirror.as_ref()) else {
-        return ViewData { tasks: vec![], pending: vec![], projects: vec![], last_sync_ok: false, last_sync_at: None };
+        return ViewData { tasks: vec![], pending: vec![], projects: vec![], last_sync_ok: false, last_sync_at: None, last_sync_error: None };
     };
     let tasks = mirror
         .view_rows()
         .unwrap_or_default()
         .iter()
-        .map(|r| serde_json::json!({"id": r.id, "title": r.title, "dueDate": r.due_date, "projectId": r.project_id, "projectTitle": r.project_title}))
+        .map(|r| serde_json::json!({"id": r.id, "title": r.title, "dueDate": r.due_date, "projectId": r.project_id, "projectTitle": r.project_title, "done": r.done, "edited": r.edited, "donePending": r.done_pending}))
         .collect();
     let pending = outbox
         .queue()
@@ -451,7 +463,7 @@ fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
         .filter_map(|k| mirror.meta_get(k).and_then(|v| v.parse::<i64>().ok()))
         .max()
         .map(|v| v.to_string());
-    ViewData { tasks, pending, projects, last_sync_ok, last_sync_at }
+    ViewData { tasks, pending, projects, last_sync_ok, last_sync_at, last_sync_error: last_sync_error.filter(|v| !v.is_empty()) }
 }
 
 #[tauri::command]
@@ -553,7 +565,9 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![quick_add, get_config, save_config, counts, view_data, refresh_mirror])
+        .invoke_handler(tauri::generate_handler![
+            quick_add, get_config, save_config, counts, view_data, refresh_mirror, edit_task, discard_edits
+        ])
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = handle.path().app_data_dir()?;
@@ -586,7 +600,20 @@ pub fn run() {
                     "toggle" => toggle_quickadd(app),
                     "view" => show_view(app),
                     "settings" => show_settings(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        // 退出前显式 checkpoint＋关闭（app.exit(0) 不跑 Drop——M1 遗留修复）
+                        {
+                            let state = app.state::<Arc<SharedApp>>();
+                            let st = state.lock().unwrap();
+                            if let Some(o) = &st.outbox {
+                                o.close();
+                            }
+                            if let Some(m) = &st.mirror {
+                                m.close();
+                            }
+                        }
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -701,4 +728,129 @@ mod migrate_tests {
         assert!(new.join("config.json").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+// ---------- M2 Task 5: 编辑值校验 ----------
+
+#[cfg(test)]
+mod edit_value_tests {
+    use super::*;
+
+    #[test]
+    fn parse_edit_value_table() {
+        // title
+        assert_eq!(
+            parse_edit_value("title", &serde_json::json!("新标题")).unwrap(),
+            ("title".to_string(), "\"新标题\"".to_string())
+        );
+        assert!(parse_edit_value("title", &serde_json::json!("   ")).is_err(), "空白拒绝");
+        assert!(parse_edit_value("title", &serde_json::json!(123)).is_err(), "非字符串拒绝");
+        // due_date
+        assert_eq!(
+            parse_edit_value("due_date", &serde_json::json!(null)).unwrap(),
+            ("due_date".to_string(), "null".to_string())
+        );
+        assert_eq!(
+            parse_edit_value("due_date", &serde_json::json!("2026-12-25")).unwrap(),
+            ("due_date".to_string(), "\"2026-12-25T00:00:00+08:00\"".to_string()),
+            "上海零点约定"
+        );
+        assert!(parse_edit_value("due_date", &serde_json::json!("2026-13-40")).is_err(), "非法日期拒绝");
+        assert!(parse_edit_value("due_date", &serde_json::json!("not-a-date")).is_err());
+        assert!(parse_edit_value("due_date", &serde_json::json!(123)).is_err());
+        // done
+        assert_eq!(
+            parse_edit_value("done", &serde_json::json!(true)).unwrap(),
+            ("done".to_string(), "true".to_string())
+        );
+        assert_eq!(
+            parse_edit_value("done", &serde_json::json!(false)).unwrap(),
+            ("done".to_string(), "false".to_string())
+        );
+        assert!(parse_edit_value("done", &serde_json::json!("yes")).is_err(), "非布尔拒绝");
+        // 未知字段
+        assert!(parse_edit_value("project_id", &serde_json::json!(1)).is_err());
+    }
+}
+
+// ---------- M2 Task 5 实现: 编辑命令 ----------
+
+// 编辑值校验＋编码：(field, new_value_json)。title 空白拒绝；due_date YYYY-MM-DD|null；
+// done 布尔。due_date 落库前换算上海零点（与服务器同形）。
+pub fn parse_edit_value(field: &str, value: &serde_json::Value) -> Result<(String, String), String> {
+    match field {
+        "title" => {
+            let s = value.as_str().ok_or_else(|| "标题必须是字符串".to_string())?;
+            let t = s.trim();
+            if t.is_empty() {
+                return Err("标题不能为空".to_string());
+            }
+            Ok(("title".to_string(), serde_json::json!(t).to_string()))
+        }
+        "due_date" => {
+            if value.is_null() {
+                return Ok(("due_date".to_string(), "null".to_string()));
+            }
+            let s = value
+                .as_str()
+                .ok_or_else(|| "到期日必须是 null 或 YYYY-MM-DD 字符串".to_string())?;
+            let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| format!("到期日格式必须是 YYYY-MM-DD：{s}"))?;
+            Ok((
+                "due_date".to_string(),
+                serde_json::json!(format!("{d}T00:00:00+08:00")).to_string(),
+            ))
+        }
+        "done" => {
+            let b = value.as_bool().ok_or_else(|| "完成标记必须是布尔值".to_string())?;
+            Ok(("done".to_string(), b.to_string()))
+        }
+        _ => Err(format!("不支持编辑的字段：{field}（仅 title/due_date/done）")),
+    }
+}
+
+#[tauri::command]
+async fn edit_task(
+    shared: tauri::State<'_, Arc<SharedApp>>,
+    task_id: i64,
+    field: String,
+    value: serde_json::Value,
+) -> Result<bool, String> {
+    let (field, new_json) = parse_edit_value(&field, &value)?;
+    let (mirror, old) = {
+        let st = shared.lock().unwrap();
+        let m = st
+            .mirror
+            .as_ref()
+            .ok_or_else(|| "镜像未初始化".to_string())?
+            .clone();
+        let old = m.task_field_value(task_id, &field);
+        (m, old)
+    };
+    let Some(old) = old else {
+        return Err(format!("任务 {task_id} 不在本地镜像，无法编辑"));
+    };
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    mirror
+        .enqueue_edit(task_id, &field, old.as_deref(), &new_json, &ts)
+        .map_err(|e| e.to_string())?;
+    trigger_mirror(&shared); // 在线秒级推送；离线空转无副作用（spec Q4）
+    Ok(true)
+}
+
+#[tauri::command]
+fn discard_edits(shared: tauri::State<'_, Arc<SharedApp>>, task_id: i64) -> Result<usize, String> {
+    let mirror = {
+        let st = shared.lock().unwrap();
+        st.mirror.as_ref().cloned()
+    };
+    let Some(m) = mirror else {
+        return Err("镜像未初始化".to_string());
+    };
+    let ids: Vec<i64> = m.pending_ops_for_task(task_id).iter().map(|o| o.id).collect();
+    let n = m.delete_ops(&ids);
+    if n > 0 {
+        trigger_mirror(&shared);
+    }
+    Ok(n)
 }
