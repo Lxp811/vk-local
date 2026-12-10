@@ -1,5 +1,6 @@
-// M1 只读镜像（Task 2 存储层）：镜像表与 outbox 同库不同表、独立连接。
-// NAS 是唯一写者——本模块对外只提供「拉取落库」与「读取」，零回写路径。
+// M2 可写镜像（M1 只读镜像升级）：镜像表与 outbox 同库不同表、独立连接。
+// NAS 仍是唯一权威——本地写走 editlog op 队列，经合并引擎推送服务器；
+// 镜像表内容永远以最近一次拉取/推送响应为准。
 
 use crate::api::{ProjectRow, TaskRow};
 use rusqlite::Connection;
@@ -80,7 +81,7 @@ impl Mirror {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        migrate_done_column(&conn);
+        migrate_done_column(&conn)?;
         Ok(Mirror {
             conn: Mutex::new(Some(conn)),
             inc_supported: std::sync::atomic::AtomicBool::new(true),
@@ -131,24 +132,25 @@ impl Mirror {
         })
     }
 
+    // meta 读写容忍已关闭（退出路径 app.exit(0) 后在途同步轮仍可能调 meta——不 panic）
     pub fn meta_get(&self, key: &str) -> Option<String> {
-        with_conn!(self, conn, {
-            conn.query_row(
-                "SELECT value FROM mirror_meta WHERE key = ?1",
-                [key],
-                |r| r.get(0),
-            )
-            .ok()
-        })
+        let guard = self.conn.lock().unwrap();
+        let conn = guard.as_ref()?;
+        conn.query_row(
+            "SELECT value FROM mirror_meta WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .ok()
     }
 
     pub fn meta_set(&self, key: &str, value: &str) {
-        with_conn!(self, conn, {
-            let _ = conn.execute(
-                "INSERT INTO mirror_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-                rusqlite::params![key, value],
-            );
-        })
+        let guard = self.conn.lock().unwrap();
+        let Some(conn) = guard.as_ref() else { return };
+        let _ = conn.execute(
+            "INSERT INTO mirror_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            rusqlite::params![key, value],
+        );
     }
 
     pub fn projects(&self) -> rusqlite::Result<Vec<ProjectInfo>> {
@@ -981,18 +983,18 @@ pub struct EditOp {
     pub error: Option<String>,
 }
 
-// M1 库升级：mirror_tasks 无 done 列时 ALTER（幂等）
-fn migrate_done_column(conn: &Connection) {
-    let has_done = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('mirror_tasks') WHERE name = 'done'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(1);
+// M1 库升级：mirror_tasks 无 done 列时 ALTER（幂等；失败如实上抛——吞掉会让后续
+// 所有带 done 的查询静默失败、视图显示空列表）
+fn migrate_done_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has_done: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('mirror_tasks') WHERE name = 'done'",
+        [],
+        |r| r.get(0),
+    )?;
     if has_done == 0 {
-        let _ = conn.execute("ALTER TABLE mirror_tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0", []);
+        conn.execute("ALTER TABLE mirror_tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    Ok(())
 }
 
 impl Mirror {
@@ -2401,5 +2403,24 @@ mod minor_norm_tests {
             2000,
         );
         assert_eq!(v3, MergeVerdict::Drop, "S(12-19)≠base(12-20)≠new(12-21) → 时间戳判：服务器新");
+    }
+}
+
+#[cfg(test)]
+mod close_safety_tests {
+    use super::*;
+    use std::fs;
+
+    // deferred minor：退出路径 close() 后在途同步轮的 meta_set 不得 panic（unwind 噪音）
+    #[test]
+    fn meta_access_after_close_is_noop_not_panic() {
+        let dir = std::env::temp_dir().join(format!("vk-closemeta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let m = Mirror::open(&dir.join("outbox.db")).unwrap();
+        m.close();
+        m.meta_set("last_full_sync", "123"); // 不得 panic
+        assert_eq!(m.meta_get("last_full_sync"), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

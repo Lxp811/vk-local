@@ -43,7 +43,7 @@ function render() {
   const groups = assembleView(data.tasks, data.pending, new Date());
   const si = $("syncinfo");
   if (data.lastSyncError) {
-    si.textContent = `推送未完成 · ${data.lastSyncError}`;
+    si.textContent = `同步异常 · ${data.lastSyncError}`;
     si.className = "stale";
   } else if (data.lastSyncOk) {
     si.textContent = `镜像更新于 ${fmtTime(data.lastSyncAt)}`;
