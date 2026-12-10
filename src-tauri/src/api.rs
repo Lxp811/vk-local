@@ -401,20 +401,26 @@ impl<T: Transport> VikunjaApi<T> {
     }
 
     pub async fn list_projects(&self) -> Result<Vec<ProjectRow>, ApiError> {
-        let mut out = Vec::new();
+        let mut out: Vec<ProjectRow> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut page = 1i64;
         loop {
             let path = format!("/api/v1/projects?page={page}&per_page=50");
             let arr = fetch_page(self, &path).await?;
             let n = arr.len();
             for v in arr {
-                out.push(ProjectRow {
+                let row = ProjectRow {
                     id: v["id"].as_i64().unwrap_or(0),
                     title: v["title"].as_str().unwrap_or_default().to_string(),
                     parent_project_id: v["parent_project_id"].as_i64(),
-                });
+                };
+                if seen.insert(row.id) {
+                    out.push(row); // v2.8 虚拟项目 id=-2 每页混入，按 id 去重
+                }
             }
-            if n == 0 || page >= 200 {
+            // 空页不再可靠（虚拟项目每页混入）：当页不满 per_page 即最后一页；
+            // 页数上限兜底（审查 M2 的假想场景仍被上限覆盖）
+            if n == 0 || n < 50 || page >= 200 {
                 break;
             }
             page += 1;
@@ -441,6 +447,50 @@ mod m1_tests {
     fn project_json(id: i64, parent: Option<i64>) -> String {
         let p = parent.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
         format!(r#"{{"id":{id},"title":"p{id}","parent_project_id":{p}}}"#)
+    }
+
+    // 验收实锤（2026-12-10 生产）：v2.8 /projects 每页都混入虚拟项目 id=-2（My Open
+    // Tasks）——实测 page=2/3 都返回 [-2]，空页永不出现 → 「空页终止」翻满 200 页、
+    // rows 里 -2 重复 200 次 → replace_projects UNIQUE 炸 → 全量永失败、水位停摆。
+    // 终止恢复「当页不满 per_page 即最后一页」，并按 id 去重兜住重复的虚拟行。
+    #[tokio::test]
+    async fn list_projects_stops_on_underfilled_page_and_dedupes() {
+        let stub = Stub::new(|_m, u, _b| {
+            if u.contains("page=1") {
+                ok(&format!("[{},{}]", project_json(3, None), project_json(-2, None)))
+            } else {
+                ok(&format!("[{}]", project_json(-2, None))) // page=2+ 只有虚拟项目（真实服务器实测）
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let rows = api.list_projects().await.unwrap();
+        let mut ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![-2, 3], "虚拟行每页重复，去重后恰两个项目");
+        let calls = api.http.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "page=1 只有 2 条 < per_page=50 即最后一页（实际 {} 次请求）",
+            calls.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_projects_full_page_then_underfill_dedupes_virtual_row() {
+        let p1: Vec<String> = (1..=50).map(|i| project_json(i, None)).collect();
+        let stub = Stub::new(move |_m, u, _b| {
+            if u.contains("page=1") {
+                ok(&format!("[{},{}]", p1.join(","), project_json(-2, None)))
+            } else {
+                ok(&format!("[{}]", project_json(-2, None)))
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let rows = api.list_projects().await.unwrap();
+        assert_eq!(rows.len(), 51, "50 真实项目 + 去重后的 -2");
+        let calls = api.http.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "满页翻到 page=2（1 条 < 50）终止");
     }
 
     fn projects_page(count: i64, parent: Option<i64>) -> String {
