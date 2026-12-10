@@ -3,6 +3,7 @@
 // 业务模块：config / api / outbox / flush / schedule。
 
 pub mod api;
+pub mod mirror;
 pub mod config;
 pub mod flush;
 pub mod outbox;
