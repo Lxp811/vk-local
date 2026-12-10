@@ -1280,12 +1280,17 @@ pub fn iso_to_unix(s: &str) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-// due_date 归一化：None 与零日期占位同归「无日期」哨兵（比较相等性用）
+// due_date 归一化（比较相等性用）：None 与零日期占位 → 「无日期」哨兵；
+// 可解析日期 → unix 秒（同一时刻的 +08:00 / Z 表示等价——deferred minor 3）；
+// 不可解析 → 原样字符串（保守不误合）
 pub fn norm_due(v: Option<&str>) -> String {
     match v {
         None => "~none~".to_string(),
         Some(s) if s.starts_with("0001-01-01") => "~none~".to_string(),
-        Some(s) => s.to_string(),
+        Some(s) => match iso_to_unix(s) {
+            Some(t) => t.to_string(),
+            None => s.to_string(),
+        },
     }
 }
 
@@ -2240,5 +2245,43 @@ mod skew_tests {
         assert_eq!(v, MergeVerdict::Keep, "2 秒内的服务器改动视同平手，归本地");
         let v2 = merge_field("title", Some("A"), "B", 1000, Some("C"), 2000);
         assert_eq!(v2, MergeVerdict::Drop, "超出容忍窗仍按时间戳判");
+    }
+}
+
+#[cfg(test)]
+mod minor_norm_tests {
+    use super::*;
+
+    // deferred minor 3：同一时刻的 +08:00 与 Z 表示视为同值（服务器会把 +08:00 归一为 Z）
+    #[test]
+    fn due_instants_equivalent_across_timezone_forms() {
+        let v = merge_field(
+            "due_date",
+            Some("2026-12-20T00:00:00+08:00"),
+            "\"2026-12-20T00:00:00+08:00\"",
+            1000,
+            Some("2026-12-19T16:00:00Z"),
+            2000,
+        );
+        assert_eq!(v, MergeVerdict::Keep, "base 与 S 同一时刻 → 远端没动 → 推本地");
+        let v2 = merge_field(
+            "due_date",
+            Some("2026-12-01T00:00:00+08:00"),
+            "\"2026-12-20T00:00:00+08:00\"",
+            1000,
+            Some("2026-12-19T16:00:00Z"),
+            2000,
+        );
+        assert_eq!(v2, MergeVerdict::Drop, "base≠S，但 S 与 new 同一刻 → 收敛丢弃");
+        // 三者皆不同时刻 → 时间戳判（本地旧于服务器 → 丢弃）
+        let v3 = merge_field(
+            "due_date",
+            Some("2026-12-20T00:00:00+08:00"),
+            "\"2026-12-21T00:00:00+08:00\"",
+            1000,
+            Some("2026-12-18T16:00:00Z"),
+            2000,
+        );
+        assert_eq!(v3, MergeVerdict::Drop, "S(12-19)≠base(12-20)≠new(12-21) → 时间戳判：服务器新");
     }
 }
