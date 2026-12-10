@@ -69,15 +69,11 @@ test("pending 置顶成组，每条带 pending 标记", () => {
   assert.equal(v.pending[0].pending, true);
 });
 
-test("pending 与镜像同名任务过渡期不双显示（以 pending 为准）", () => {
-  // 镜像里已有同 id 记录、outbox 也还留着（同步时序窗口）——pending 组胜出
+test("pending 与镜像是两个 id 空间：同 id 数值互不相干，镜像任务不得被吞", () => {
   const now = new Date("2026-12-10T04:00:00Z");
-  const mirror = [{ id: "o1", title: "刚记的", dueDate: null }];
-  const pending = [{ id: "o1", title: "刚记的", createdAt: "2026-12-10T04:00:00Z" }];
+  const mirror = [{ id: 5, title: "服务器任务#5", dueDate: null }];
+  const pending = [{ id: 5, title: "本地队列第5行", createdAt: "2026-12-10T04:00:00Z" }];
   const v = assembleView(mirror, pending, now);
-  assert.deepEqual(
-    v.pending.map((t) => t.id),
-    ["o1"]
-  );
-  assert.equal(v.none.length, 0);
+  assert.deepEqual(v.pending.map((t) => t.title), ["本地队列第5行"]);
+  assert.deepEqual(v.none.map((t) => t.title), ["服务器任务#5"]); // 旧实现误去重吞掉
 });

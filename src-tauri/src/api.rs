@@ -372,8 +372,8 @@ impl<T: Transport> VikunjaApi<T> {
                     updated: v["updated"].as_str().unwrap_or_default().to_string(),
                 });
             }
-            if n < 50 {
-                break;
+            if n == 0 || page >= 200 {
+                break; // 空页终止；页数上限兜底服务器无视 per_page 的情形（审查 M2）
             }
             page += 1;
         }
@@ -394,7 +394,7 @@ impl<T: Transport> VikunjaApi<T> {
                     parent_project_id: v["parent_project_id"].as_i64(),
                 });
             }
-            if n < 50 {
+            if n == 0 || page >= 200 {
                 break;
             }
             page += 1;
@@ -435,6 +435,8 @@ mod m1_tests {
                 ok(&tasks_page(1..=50, "2026-12-15T00:00:00+08:00"))
             } else if u.contains("page=2") {
                 ok(&tasks_page(51..=51, ""))
+            } else if u.contains("page=3") {
+                ok("[]")
             } else {
                 None
             }
@@ -452,6 +454,27 @@ mod m1_tests {
         assert!(calls[0].1.contains("filter=done")); // filter 参数在位（URL 编码后）
     }
 
+    // 审查 M2：服务器无视 per_page 定长返回时必须拉全（空页终止 + 页数上限）
+    #[tokio::test]
+    async fn list_tasks_handles_fixed_size_pages() {
+        let stub = Stub::new(move |_m, u, _b| {
+            if u.contains("page=1") {
+                ok(&tasks_page(1..=25, ""))
+            } else if u.contains("page=2") {
+                ok(&tasks_page(26..=50, ""))
+            } else if u.contains("page=3") {
+                ok(&tasks_page(51..=75, ""))
+            } else if u.contains("page=4") {
+                ok("[]")
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let rows = api.list_tasks("done = false").await.unwrap();
+        assert_eq!(rows.len(), 75);
+    }
+
     #[tokio::test]
     async fn list_projects_parses_parent_and_paginates() {
         let stub = Stub::new(|_m, u, _b| {
@@ -459,6 +482,8 @@ mod m1_tests {
                 ok(&projects_page(50, Some(2)))
             } else if u.contains("page=2") {
                 ok(&format!("[{}]", project_json(51, None)))
+            } else if u.contains("page=3") {
+                ok("[]")
             } else {
                 None
             }

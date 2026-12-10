@@ -182,10 +182,11 @@ $("refresh").addEventListener("click", async () => {
   try {
     await invoke("refresh_mirror");
   } finally {
-    // mirror-updated 事件会重置 syncing 并重渲染；这里兜底
-    setTimeout(() => {
+    // mirror-updated 事件会重置 syncing 并重渲染；同步失败时事件不来，
+    // 兜底定时器重拉一次让 stale 状态（lastSyncOk=false）上屏（审查 I5）
+    setTimeout(async () => {
       syncing = false;
-      render();
+      await pull();
     }, 4000);
   }
 });

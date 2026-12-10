@@ -1,6 +1,5 @@
-// vk-local Tauri 版壳层（平移自 main.cjs）：托盘、全局热键、快录/设置窗口、
-// 单实例、四条 IPC 命令、补投调度（退避）、%APPDATA% 数据迁移。
-// 业务模块：config / api / outbox / flush / schedule。
+// vk-local Tauri 版壳层：托盘、全局热键、快录/设置/查看窗口、单实例、IPC 命令、补投调度（退避）、镜像同步调度、%APPDATA% 数据迁移。
+// 业务模块：config / api / outbox / flush / schedule / mirror。
 
 pub mod api;
 pub mod mirror;
@@ -286,6 +285,9 @@ async fn try_flush_inner(app: &AppHandle, shared: &Arc<SharedApp>) {
         }
     }
     rebuild_tray(app);
+    if r.flushed > 0 {
+        trigger_mirror(shared); // 补投成功即保鲜镜像（V8 无缝隙——审查 I4）
+    }
 }
 
 // 调度任务：退避睡眠或被立即触发 → try_flush（平移 main.cjs 的 scheduleFlush/tryFlush 组合）
@@ -320,7 +322,12 @@ async fn sync_mirror(app: &AppHandle, shared: &Arc<SharedApp>) {
             let _ = app.emit("mirror-updated", ());
             eprintln!("[vk-local] mirror {}: +{} -{}", outcome.mode, outcome.upserted, outcome.deleted);
         }
-        Err(e) => eprintln!("[vk-local] mirror sync failed: {e}"),
+        Err(e) => {
+            eprintln!("[vk-local] mirror sync failed: {e}");
+            if let Ok(d) = app.path().app_data_dir() {
+                boot_log(&d, &format!("mirror sync failed: {e}"));
+            }
+        }
     }
 }
 
@@ -435,8 +442,16 @@ fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
         .iter()
         .map(|p| serde_json::json!({"id": p.id, "title": p.title, "parentId": p.parent_project_id}))
         .collect();
-    let last_sync_at = mirror.meta_get("last_full_sync").or_else(|| mirror.meta_get("last_inc_sync"));
-    ViewData { tasks, pending, projects, last_sync_ok: last_sync_at.is_some(), last_sync_at }
+    // last_sync_ok 由错误态推导（成功过一次不再是永久 true——审查 I5）；
+    // last_sync_at 取双水位较大者（增量每分钟成功时不再少报 10 分钟）
+    let last_sync_error = mirror.meta_get("last_sync_error");
+    let last_sync_ok = last_sync_error.as_deref().map(|v| v.is_empty()).unwrap_or(true);
+    let last_sync_at = ["last_full_sync", "last_inc_sync"]
+        .iter()
+        .filter_map(|k| mirror.meta_get(k).and_then(|v| v.parse::<i64>().ok()))
+        .max()
+        .map(|v| v.to_string());
+    ViewData { tasks, pending, projects, last_sync_ok, last_sync_at }
 }
 
 #[tauri::command]
@@ -637,9 +652,10 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
-            // 拦截关闭：窗口销毁后托盘入口静默失效、两窗全销毁会退出应用（审查 C2）
+            // 拦截关闭：窗口销毁后托盘入口静默失效、两窗全销毁会退出应用（审查 C2；
+            // view 是 M1 审查 C1 的同类缺陷——三个窗口全部拦截）
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "quickadd" || window.label() == "settings" {
+                if window.label() == "quickadd" || window.label() == "settings" || window.label() == "view" {
                     api.prevent_close();
                     let _ = window.hide();
                 }

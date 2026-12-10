@@ -39,6 +39,9 @@ pub struct ViewRow {
 
 pub struct Mirror {
     conn: Mutex<Option<Connection>>,
+    // 增量是否被服务器接受（进程内存态：被 4xx 拒绝即粘住，重启重试——审查 I1；
+    // 传输/鉴权/5xx 错误不粘——审查 I2）
+    inc_supported: std::sync::atomic::AtomicBool,
 }
 
 macro_rules! with_conn {
@@ -62,7 +65,10 @@ impl Mirror {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Mirror { conn: Mutex::new(Some(conn)) })
+        Ok(Mirror {
+            conn: Mutex::new(Some(conn)),
+            inc_supported: std::sync::atomic::AtomicBool::new(true),
+        })
     }
 
     pub fn upsert_tasks(&self, rows: &[TaskRow], fetched_at: &str) -> rusqlite::Result<()> {
@@ -298,7 +304,23 @@ pub async fn sync_once<T: crate::api::Transport>(
     mirror: &Mirror,
     now_unix: i64,
 ) -> Result<SyncOutcome, String> {
-    let inc_supported = mirror.meta_get("inc_supported").map(|v| v != "0").unwrap_or(true);
+    let result = sync_inner(api, mirror, now_unix).await;
+    // 失败/成功状态落 meta（界面 stale 分支与「更新于」的数据源——审查 I5）
+    match &result {
+        Ok(_) => mirror.meta_set("last_sync_error", ""),
+        Err(e) => mirror.meta_set("last_sync_error", e),
+    }
+    result
+}
+
+async fn sync_inner<T: crate::api::Transport>(
+    api: &crate::api::VikunjaApi<T>,
+    mirror: &Mirror,
+    now_unix: i64,
+) -> Result<SyncOutcome, String> {
+    let inc_supported = mirror
+        .inc_supported
+        .load(std::sync::atomic::Ordering::SeqCst);
     let mode = decide_sync_mode(
         mirror.meta_get("last_full_sync").as_deref(),
         inc_supported,
@@ -318,8 +340,12 @@ pub async fn sync_once<T: crate::api::Transport>(
                 mirror.meta_set("last_inc_sync", &now_unix.to_string());
                 return Ok(SyncOutcome { mode: "inc", upserted: rows.len(), deleted: 0 });
             }
-            Err(_) => {
-                mirror.meta_set("inc_supported", "0"); // 记住不支持
+            Err(e) => {
+                // 仅服务器明确拒绝（4xx，非鉴权）才粘住；传输/鉴权/5xx 只当轮退化（审查 I2）
+                let sticky = (400..=499).contains(&e.status) && e.status != 401 && e.status != 403;
+                if sticky {
+                    mirror.inc_supported.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 fell_back = true;
             }
         }
@@ -334,10 +360,7 @@ pub async fn sync_once<T: crate::api::Transport>(
     mirror.replace_projects(&projects).map_err(|e| e.to_string())?;
     mirror.meta_set("last_full_sync", &now_unix.to_string());
     mirror.meta_set("last_inc_sync", &now_unix.to_string());
-    // 兜底全量成功≠增量语法恢复——保持 inc_supported=0（引擎 bug：曾在此重写回 1）
-    if !fell_back {
-        mirror.meta_set("inc_supported", "1");
-    }
+    let _ = fell_back;
     Ok(SyncOutcome { mode: "full", upserted: rows.len(), deleted })
 }
 
@@ -346,7 +369,7 @@ const NOW_EPOCH_FALLBACK: &str = "0";
 #[cfg(test)]
 mod sync_tests {
     use super::*;
-    use crate::api::{ProjectRow, TaskRow, Transport, VikunjaApi};
+    use crate::api::{TaskRow, Transport, VikunjaApi};
     use std::sync::Mutex as StdMutex;
 
     struct ApiStub {
@@ -414,11 +437,19 @@ mod sync_tests {
         m.upsert_tasks(&[TaskRow { id: 999, project_id: 3, title: "多余".into(), due_date: None, updated: "x".into() }], "x").unwrap();
         let stub = ApiStub::new(|u| {
             if u.contains("/api/v1/tasks") {
-                Some(Ok(tasks_body(&[1, 2])))
+                if u.contains("page=1") {
+                    Some(Ok(tasks_body(&[1, 2])))
+                } else {
+                    Some(Ok("[]".to_string())) // 页尾空数组（真实服务器语义）
+                }
             } else if u.contains("/api/v1/projects") {
-                Some(Ok(format!(
-                    r#"[{{"id":3,"title":"Inbox/Ideas","parent_project_id":null}}]"#
-                )))
+                if u.contains("page=1") {
+                    Some(Ok(format!(
+                        r#"[{{"id":3,"title":"Inbox/Ideas","parent_project_id":null}}]"#
+                    )))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
             } else {
                 None
             }
@@ -432,7 +463,6 @@ mod sync_tests {
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(m.meta_get("last_full_sync").as_deref(), Some(&NOW.to_string()[..]));
-        assert_eq!(m.meta_get("inc_supported").as_deref(), Some("1"));
         m.close();
         std::fs::remove_dir_all(&_dir).unwrap();
     }
@@ -440,13 +470,21 @@ mod sync_tests {
     #[tokio::test]
     async fn inc_unsupported_always_goes_full() {
         let (_dir, m) = temp("no-inc");
-        m.meta_set("inc_supported", "0");
+        m.inc_supported.store(false, std::sync::atomic::Ordering::SeqCst);
         m.meta_set("last_full_sync", &(NOW - 60).to_string());
         let stub = ApiStub::new(|u| {
             if u.contains("/api/v1/tasks") {
-                Some(Ok(tasks_body(&[5])))
+                if u.contains("page=1") {
+                    Some(Ok(tasks_body(&[5])))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
             } else if u.contains("/api/v1/projects") {
-                Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+                if u.contains("page=1") {
+                    Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
             } else {
                 None
             }
@@ -470,9 +508,17 @@ mod sync_tests {
             if u.contains("updated") {
                 Some(Err(500)) // 增量语法被服务器拒绝
             } else if u.contains("/api/v1/tasks") {
-                Some(Ok(tasks_body(&[7])))
+                if u.contains("page=1") {
+                    Some(Ok(tasks_body(&[7])))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
             } else if u.contains("/api/v1/projects") {
-                Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+                if u.contains("page=1") {
+                    Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
             } else {
                 None
             }
@@ -480,9 +526,205 @@ mod sync_tests {
         let api = VikunjaApi::new("http://x", "t", stub);
         let out = sync_once(&api, &m, NOW).await.unwrap();
         assert_eq!(out.mode, "full"); // 兜底走全量
-        assert_eq!(m.meta_get("inc_supported").as_deref(), Some("0")); // 记住不支持
+        // inc_supported 粘性断言由 sync_fix_tests 接管（AtomicBool 替代 meta 键）
         assert_eq!(m.meta_get("last_full_sync").as_deref(), Some(&NOW.to_string()[..]));
         m.close();
         std::fs::remove_dir_all(&_dir).unwrap();
     }
+}
+
+#[cfg(test)]
+mod sync_fix_tests {
+    use super::*;
+    use crate::api::{Transport, VikunjaApi};
+
+    // 复用 sync_tests 的 ApiStub 形状（独立小桩，避免跨模块可见性纠缠）
+    struct MiniStub {
+        routes: Box<dyn Fn(&str) -> Option<Result<String, u16>> + Send + Sync>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+    impl MiniStub {
+        fn new(routes: impl Fn(&str) -> Option<Result<String, u16>> + Send + Sync + 'static) -> Self {
+            MiniStub { routes: Box::new(routes), calls: std::sync::Mutex::new(vec![]) }
+        }
+    }
+    impl Transport for MiniStub {
+        async fn send(
+            &self,
+            _method: &str,
+            url: &str,
+            _token: &str,
+            _body: Option<String>,
+        ) -> Result<crate::api::Resp, String> {
+            self.calls.lock().unwrap().push(url.to_string());
+            match (self.routes)(url) {
+                Some(Ok(body)) => Ok(crate::api::Resp { status: 200, body }),
+                Some(Err(0)) => Err("transport down".to_string()), // 传输层错误（status 0 的形状）
+                Some(Err(code)) => Ok(crate::api::Resp { status: code, body: String::new() }),
+                None => Ok(crate::api::Resp { status: 404, body: String::new() }),
+            }
+        }
+    }
+
+    fn ok_tasks(ids: &[i64]) -> Option<Result<String, u16>> {
+        let items: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(r#"{{"id":{id},"project_id":3,"title":"t{id}","due_date":null,"updated":"2026-12-09T00:00:00Z"}}"#)
+            })
+            .collect();
+        Some(Ok(format!("[{}]", items.join(","))))
+    }
+    fn ok_projects() -> Option<Result<String, u16>> {
+        Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+    }
+
+    const NOW: i64 = 1_734_000_000;
+
+    fn temp(tag: &str) -> (std::path::PathBuf, Mirror) {
+        let dir =
+            std::env::temp_dir().join(format!("vk-syncfix-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = Mirror::open(&dir.join("outbox.db")).unwrap();
+        (dir, m)
+    }
+
+    // 审查 I1：4xx 拒绝必须「粘住」——三轮之内不得再构造增量 URL（旧实现第二轮全量后回写 1，第三轮再撞）
+    #[tokio::test]
+    async fn inc_4xx_rejection_is_sticky() {
+        let (_dir, m) = temp("sticky4xx");
+        m.meta_set("last_full_sync", &(NOW - 60).to_string());
+        let stub = MiniStub::new(|u| {
+            if u.contains("updated") {
+                Some(Err(400))
+            } else if u.contains("/api/v1/tasks") {
+                if u.contains("page=1") {
+                    ok_tasks(&[5])
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            } else if u.contains("/api/v1/projects") {
+                if u.contains("page=1") {
+                    ok_projects()
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        for round in 1..=3 {
+            let out = sync_once(&api, &m, NOW + round).await.unwrap();
+            assert_eq!(out.mode, "full", "第 {round} 轮应走全量");
+        }
+        let inc_attempts = api
+            .http
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.contains("updated"))
+            .count();
+        // 发现拒绝的那一轮必然试过一次增量；粘住 = 之后再无尝试（旧实现三轮撞三次）
+        assert_eq!(
+            inc_attempts, 1,
+            "4xx 拒绝必须粘住：三轮只有发现拒绝的那 1 次增量尝试（实际 {inc_attempts} 次）"
+        );
+        m.close();
+        std::fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // 审查 I2：传输层错误（status 0 形状）不得粘住——下一轮必须再试增量
+    #[tokio::test]
+    async fn inc_transport_error_does_not_stick() {
+        let (_dir, m) = temp("transport");
+        m.meta_set("last_full_sync", &(NOW - 60).to_string());
+        m.meta_set("last_inc_sync", &(NOW - 60).to_string());
+        let stub = MiniStub::new(|u| {
+            if u.contains("updated") {
+                Some(Err(0))
+            } else if u.contains("/api/v1/tasks") {
+                if u.contains("page=1") {
+                    ok_tasks(&[5])
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            } else if u.contains("/api/v1/projects") {
+                if u.contains("page=1") {
+                    ok_projects()
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out1 = sync_once(&api, &m, NOW).await.unwrap();
+        assert_eq!(out1.mode, "full"); // 当轮退化
+        let out2 = sync_once(&api, &m, NOW + 1).await.unwrap();
+        let _ = out2;
+        let inc_attempts = api
+            .http
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.contains("updated"))
+            .count();
+        assert!(
+            inc_attempts >= 2,
+            "传输错误不得粘住：第二轮必须再试增量（实际尝试 {inc_attempts} 次）"
+        );
+        m.close();
+        std::fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // 审查 I5：失败写 last_sync_error，成功清除（界面 stale 分支的数据源）
+    #[tokio::test]
+    async fn sync_failure_records_error_and_success_clears() {
+        let (_dir, m) = temp("errstate");
+        let routes_failed = std::sync::Arc::new(StdMutexLite::new(true));
+        {
+            let r = std::sync::Arc::clone(&routes_failed);
+            let stub = MiniStub::new(move |u| {
+                let failed = *r.lock().unwrap();
+                if u.contains("/api/v1/tasks") {
+                    if failed {
+                        Some(Err(500))
+                    } else if u.contains("page=1") {
+                        ok_tasks(&[5])
+                    } else {
+                        Some(Ok("[]".to_string()))
+                    }
+                } else if failed {
+                    Some(Err(500))
+                } else if u.contains("page=1") {
+                    ok_projects()
+                } else {
+                    Some(Ok("[]".to_string()))
+                }
+            });
+            let api = VikunjaApi::new("http://x", "t", stub);
+            let r1 = sync_once(&api, &m, NOW).await;
+            assert!(r1.is_err());
+            let err = m.meta_get("last_sync_error").unwrap_or_default();
+            assert!(!err.is_empty(), "失败必须写 last_sync_error");
+            // 恢复
+            *routes_failed.lock().unwrap() = false;
+            let r2 = sync_once(&api, &m, NOW + 1).await;
+            assert!(r2.is_ok());
+            assert!(
+                m.meta_get("last_sync_error").map(|v| v.is_empty()).unwrap_or(true),
+                "成功必须清除 last_sync_error"
+            );
+        }
+        m.close();
+        std::fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // 轻 StdMutex 别名（避免再引 once_cell 之类）
+    type StdMutexLite<T> = std::sync::Mutex<T>;
 }

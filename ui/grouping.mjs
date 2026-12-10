@@ -18,12 +18,11 @@ export function assembleView(mirrorTasks, pending, now) {
   const tomorrowKey = dayKey(addDays(now, 1));
   const groups = { pending: [], overdue: [], today: [], tomorrow: [], later: [], none: [] };
 
-  // 同步窗口期内镜像可能已有同 id 记录——pending 胜出，不双显示
-  const pendingIds = new Set(pending.map((p) => String(p.id)));
+  // pending 与镜像分属两个 id 空间（本地行号 / 服务器任务号），不做去重——
+  // 旧实现的同 id 去重会吞掉数值撞车的真实镜像任务（审查 I3）
   for (const p of pending) groups.pending.push({ ...p, pending: true });
 
   for (const t of mirrorTasks) {
-    if (pendingIds.has(String(t.id))) continue;
     if (!t.dueDate) {
       groups.none.push(t);
       continue;
