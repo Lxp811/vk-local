@@ -82,7 +82,9 @@
 - **推荐安装位置**：`D:\001_program_exe\vk-local`（安装时可自选目录）
 - 2026-12-09 起 Electron 打包链（electron-builder.yml / ELECTRON_MIRROR / ELECTRON_BUILDER_BINARIES_MIRROR）随 Electron 退役作废，git 历史可查
 
-## M1 遗留小项处置结果（2026-12-10 M2 顺手捡拾完毕）
+## M1 遗留小项处置结果（2026-12-10 M2 顺手捡拾完毕；深审 deferred minors 亦于验收后当日清偿）
+
+- ✅ 深审 deferred minors 清偿（7f0de0a…84a5a7a）：项目视图排序零日期沉底；due 瞬时等价（+08:00≡Z）；空操作编辑跳过 POST；推送响应异常（title 空）保留重试；双字段单请求＋5xx 不推测试钉；ALTER 迁移失败如实上抛；退出路径 meta 访容错；Cargo.toml 版本对齐 0.2.0；mirror.rs 头注释更新；syncinfo 文案覆盖双失败。未做：两轮 rebase 集成测试（单测＋live V12 已覆盖，刻意省略）
 
 - ✅ 已捡：补投 sent 带本地 id（flush 结果 `(local,server)` 对＋bootlog）；config 空串/null 守护；配置写盘失败如实报错；退出 checkpoint WAL（quit 路径显式 close）；`ui/index.html` 真实说明；view.html 相对引用；组内排序（due 升序/同日按 title/none 按 title/pending 按 createdAt）；托盘 tooltip 热键占用提示；直投失败组件级测试（capture_direct 抽取）
 - ✅ 核实不修：失败 streak「双计」——不实。try_flush_inner 唯一 +1 位点，手动/调度并发由 flushing 标志串行化，两轮失败 +2 是两轮真实计数
