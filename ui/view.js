@@ -114,11 +114,14 @@ function renderTime(groups) {
 // ---------- 按项目视图 ----------
 
 function projectChildren(pid) {
-  // Vikunja 顶级项目的 parent_project_id 是 0 而非 null（真实数据实证）——两者都视作根
+  // Vikunja 顶级项目的 parent_project_id 是 0 而非 null（真实数据实证）——两者都视作根。
+  // M3：虚拟项目（id<=0，如 -2 My Open Tasks）不是真实容器，树上一并清掉（Review Focus 2）
   if (pid === null) {
-    return data.projects.filter((p) => p.parentId === null || p.parentId === 0);
+    return data.projects.filter(
+      (p) => p.id > 0 && (p.parentId === null || p.parentId === 0)
+    );
   }
-  return data.projects.filter((p) => p.parentId === pid);
+  return data.projects.filter((p) => p.id > 0 && p.parentId === pid);
 }
 
 function aggregateTasks(pid) {
@@ -302,6 +305,68 @@ $("dueClear").addEventListener("click", async () => {
 $("dueClose").addEventListener("click", hideDuePop);
 document.addEventListener("mousedown", (e) => {
   if (!e.target.closest("#duePop") && !e.target.closest(".due-chip")) hideDuePop();
+});
+
+// ---------- 新建项目（M3） ----------
+
+async function openProjPop() {
+  const pop = $("projPop");
+  $("projName").value = "";
+  $("projErr").textContent = "";
+  // 父项目候选：首项「顶级」value 0，其余按树缩进；默认当前选中项目
+  try {
+    const d = await invoke("capture_projects");
+    const opts = [`<option value="0">顶级</option>`];
+    const byParent = new Map();
+    for (const p of d.projects) {
+      const key = p.parentId && p.parentId > 0 ? p.parentId : 0;
+      if (!byParent.has(key)) byParent.set(key, []);
+      byParent.get(key).push(p);
+    }
+    const walk = (pid, depth) => {
+      const children = (byParent.get(pid) || []).sort((a, b) => a.title.localeCompare(b.title, "zh"));
+      for (const c of children) {
+        opts.push(`<option value="${c.id}">${"　".repeat(depth)}${esc(c.title)}</option>`);
+        walk(c.id, depth + 1);
+      }
+    };
+    walk(0, 1);
+    $("projParent").innerHTML = opts.join("");
+  } catch (e) {
+    $("projParent").innerHTML = `<option value="0">顶级</option>`;
+  }
+  const sel = $("projParent");
+  sel.value = selectedProject != null && sel.querySelector(`option[value="${selectedProject}"]`)
+    ? String(selectedProject)
+    : "0";
+  pop.hidden = false;
+  $("projName").focus();
+}
+
+async function saveNewProject() {
+  const name = $("projName").value.trim();
+  if (!name) {
+    $("projErr").textContent = "项目名称不能为空";
+    return;
+  }
+  const pv = $("projParent").value;
+  const parentId = pv === "0" ? null : Number(pv);
+  try {
+    await invoke("create_project", { title: name, parentId });
+    $("projPop").hidden = true;
+    // 树刷新由 mirror-updated → pull → render 完成（服务器态拉回后才出现，绝不本地造假节点）
+  } catch (e) {
+    $("projErr").textContent = String(e); // 离线=连接失败文案，弹层内如实显示
+  }
+}
+
+$("newProj").addEventListener("click", openProjPop);
+$("projSave").addEventListener("click", saveNewProject);
+$("projCancel").addEventListener("click", () => { $("projPop").hidden = true; });
+$("projName").addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Enter") saveNewProject();
+  else if (e.key === "Escape") $("projPop").hidden = true;
 });
 
 // ---------- 装配 ----------

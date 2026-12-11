@@ -41,9 +41,28 @@
       #main { flex: 1; overflow: hidden; display: flex; }
       #timeView { flex: 1; overflow-y: auto; padding: 10px 14px 20px; }
       #projView { flex: 1; display: none; overflow: hidden; }
-      #projTree {
+      #projSide {
         width: 240px;
         border-right: 1px solid #2a3140;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      #projBar { padding: 8px; border-bottom: 1px solid #2a3140; flex: none; }
+      #projBar button {
+        font: inherit;
+        font-size: 12px;
+        width: 100%;
+        padding: 5px 0;
+        background: #2a3140;
+        color: #e8eaf0;
+        border: 1px solid #39415a;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      #projBar button:hover { background: #35406a; }
+      #projTree {
+        flex: 1;
         overflow-y: auto;
         padding: 8px 0;
       }
@@ -125,6 +144,52 @@
         cursor: pointer;
       }
       #duePop button:hover { background: #35406a; }
+      /* M3：新建项目弹层（duePop 同族） */
+      #projPop {
+        position: fixed;
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        background: #232a38;
+        border: 1px solid #39415a;
+        border-radius: 8px;
+        padding: 10px 12px;
+        width: 240px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      }
+      #projPop input[type="text"] {
+        font: inherit;
+        background: #1a1f29;
+        color: #e8eaf0;
+        border: 1px solid #39415a;
+        border-radius: 4px;
+        padding: 4px 8px;
+      }
+      #projPop select {
+        font: inherit;
+        font-size: 13px;
+        background: #1a1f29;
+        color: #e8eaf0;
+        border: 1px solid #39415a;
+        border-radius: 4px;
+        padding: 4px 6px;
+        color-scheme: dark;
+      }
+      #projPop .row { display: flex; gap: 6px; justify-content: flex-end; }
+      #projPop button {
+        font: inherit;
+        font-size: 12px;
+        padding: 3px 10px;
+        background: #2a3140;
+        color: #e8eaf0;
+        border: 1px solid #39415a;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      #projPop button:hover { background: #35406a; }
+      #projPop #projErr { color: #e07a7a; font-size: 12px; min-height: 14px; }
+      .tree-label.drop-hint { outline: 1px dashed #4a72d6; background: #35406a; }
     </style>
     <script type="module" src="./view.js"></script>
   </head>
@@ -138,7 +203,10 @@
     <div id="main">
       <div id="timeView"></div>
       <div id="projView">
-        <div id="projTree"></div>
+        <div id="projSide">
+          <div id="projBar"><button id="newProj" title="在选中项目下新建（可选顶级）">＋ 新建项目</button></div>
+          <div id="projTree"></div>
+        </div>
         <div id="projTasks"></div>
       </div>
     </div>
@@ -148,5 +216,12 @@
       <button id="dueClear">清除</button>
       <button id="dueClose">取消</button>
     </div>
+    <div id="projPop" hidden>
+      <input type="text" id="projName" placeholder="项目名称" autocomplete="off" />
+      <select id="projParent"></select>
+      <div class="row"><button id="projSave">保存</button><button id="projCancel">取消</button></div>
+      <div id="projErr"></div>
+    </div>
+    <script>document.addEventListener("contextmenu", (e) => e.preventDefault());</script>
   </body>
 </html>
