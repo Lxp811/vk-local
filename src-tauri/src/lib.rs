@@ -14,7 +14,7 @@ use outbox::Outbox;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use mirror::Mirror;
+use mirror::{Mirror, refresh_projects_only};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -385,7 +385,12 @@ fn trigger_mirror(shared: &Arc<SharedApp>) {
 // ---------- IPC 命令（返回形状见 Global Constraints） ----------
 
 #[tauri::command]
-async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, title: String) -> Result<CaptureResult, String> {
+async fn quick_add(
+    app: AppHandle,
+    shared: tauri::State<'_, Arc<SharedApp>>,
+    title: String,
+    project_id: Option<i64>,
+) -> Result<CaptureResult, String> {
     let title = title.trim().to_string();
     if title.is_empty() {
         return Ok(CaptureResult { mode: "empty".into(), task_id: None, queue: None, error: None });
@@ -394,15 +399,17 @@ async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, tit
     boot_log(&data_dir, &format!("quick-add: {}", &title.chars().take(30).collect::<String>()));
 
     // 锁内只做同步工作：入队 + 克隆 Arc，await 在锁外（平移 main.cjs quick-add handler）
-    let (ob, api, project_id) = {
+    let (ob, api, resolved_default) = {
         let st = shared.lock().unwrap();
         let Some(ob) = st.outbox.as_ref() else {
             return Ok(CaptureResult { mode: "error".into(), task_id: None, queue: None, error: Some("outbox 未初始化".into()) });
         };
         (ob.clone(), st.api.clone(), st.project_id)
     };
+    // M3：显式目标优先，缺省落默认项目（解析后的 state 值）
+    let target = project_id.or(resolved_default);
 
-    let mut result = match (api, project_id) {
+    let mut result = match (api, target) {
         (Some(api), Some(pid)) => {
             // 直投核心（capture_direct，flush.rs 可测单元；语义与原内联分支一致）
             let (id, mode, task_id, err) =
@@ -411,21 +418,20 @@ async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, tit
             CaptureResult { mode: mode.into(), task_id, queue: None, error: err }
         }
         _ => {
-            ob.enqueue(&title, None);
+            // 离线/默认未解析：显式目标随行落库（Task 2 的 project_id 列）
+            ob.enqueue(&title, project_id);
             CaptureResult { mode: "queued".into(), task_id: None, queue: Some(ob.counts().queue), error: None }
         }
     };
     if result.mode == "queued" {
         result.queue = Some(ob.counts().queue); // 以最终状态为准（直投失败已 markFailed）
+        // M3：入队即触发一轮补投（覆盖离线转在线与默认未解析两况；直投失败的同轮立即重试）
+        let (h, s) = (app.clone(), shared.inner().clone());
+        tauri::async_runtime::spawn(async move { try_flush(h, s).await });
     }
     rebuild_tray(&app);
     if result.mode == "sent" {
         trigger_mirror(&shared); // 录入成功即保鲜镜像（V8 无缝隙的秒级窗口）
-    }
-    if project_id.is_none() {
-        // 无 projectId → 触发补投（平移 main.cjs：if (!projectId) tryFlush()）
-        let (h, s) = (app.clone(), shared.inner().clone());
-        tauri::async_runtime::spawn(async move { try_flush(h, s).await });
     }
     boot_log(&data_dir, &format!("quick-add done: {}", result.mode));
     Ok(result)
@@ -465,10 +471,32 @@ fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
         .iter()
         .map(|r| serde_json::json!({"id": r.id, "title": r.title, "dueDate": r.due_date, "projectId": r.project_id, "projectTitle": r.project_title, "done": r.done, "edited": r.edited, "donePending": r.done_pending}))
         .collect();
+    // M3：pending 行带出目标项目名（NULL=默认项目）；视图显示「⏳ 待同步 → 项目名」
+    let proj_titles: std::collections::HashMap<i64, String> = mirror
+        .projects()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.id > 0)
+        .map(|p| (p.id, p.title))
+        .collect();
+    let default_title = st
+        .config
+        .as_ref()
+        .map(|c| c.default_project_title.clone())
+        .unwrap_or_default();
     let pending = outbox
         .queue()
         .iter()
-        .map(|r| serde_json::json!({"id": r.id, "title": r.title, "createdAt": r.created_at}))
+        .map(|r| {
+            let pt = r
+                .project_id
+                .and_then(|pid| proj_titles.get(&pid).cloned())
+                .unwrap_or_else(|| default_title.clone());
+            serde_json::json!({
+                "id": r.id, "title": r.title, "createdAt": r.created_at,
+                "projectId": r.project_id, "projectTitle": pt
+            })
+        })
         .collect();
     let projects = mirror
         .projects()
@@ -594,7 +622,8 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
-            quick_add, get_config, save_config, counts, view_data, refresh_mirror, edit_task, discard_edits
+            quick_add, get_config, save_config, counts, view_data, refresh_mirror, edit_task, discard_edits,
+            create_project, capture_projects
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -796,8 +825,54 @@ mod edit_value_tests {
             ("done".to_string(), "false".to_string())
         );
         assert!(parse_edit_value("done", &serde_json::json!("yes")).is_err(), "非布尔拒绝");
-        // 未知字段
-        assert!(parse_edit_value("project_id", &serde_json::json!(1)).is_err());
+        // 未知字段（M3 起 project_id 合法，见 m3_move_tests）
+        assert!(parse_edit_value("priority", &serde_json::json!(1)).is_err());
+    }
+}
+
+// ---------- M3 Task 6: project_id 编辑（parse 矩阵＋移动目标校验） ----------
+
+#[cfg(test)]
+mod m3_move_tests {
+    use super::*;
+    use crate::api::ProjectRow;
+    use crate::mirror::Mirror;
+
+    fn temp_mirror(tag: &str) -> (std::path::PathBuf, Mirror) {
+        let dir = std::env::temp_dir().join(format!("vk-move-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = Mirror::open(&dir.join("outbox.db")).unwrap();
+        (dir, m)
+    }
+
+    #[test]
+    fn parse_project_id_matrix() {
+        assert_eq!(
+            parse_edit_value("project_id", &serde_json::json!(5)).unwrap(),
+            ("project_id".to_string(), "5".to_string())
+        );
+        assert!(parse_edit_value("project_id", &serde_json::json!(0)).is_ok(), "parse 层只拦负数；0/存在性由命令层裁决");
+        assert!(parse_edit_value("project_id", &serde_json::json!(-1)).is_err(), "负数拒绝");
+        assert!(parse_edit_value("project_id", &serde_json::json!(1.5)).is_err(), "非整数拒绝");
+        assert!(parse_edit_value("project_id", &serde_json::json!("5")).is_err(), "字符串拒绝");
+        assert!(parse_edit_value("project_id", &serde_json::json!(null)).is_err(), "null 拒绝");
+    }
+
+    #[test]
+    fn validate_move_target_matrix() {
+        let (_d, m) = temp_mirror("matrix");
+        m.replace_projects(&[
+            ProjectRow { id: 5, title: "p5".to_string(), parent_project_id: None },
+            ProjectRow { id: -2, title: "My Open Tasks".to_string(), parent_project_id: None },
+        ])
+        .unwrap();
+        assert!(validate_move_target(&m, 5).is_ok());
+        assert!(validate_move_target(&m, 0).is_err(), "顶级不是合法移动目标");
+        assert!(validate_move_target(&m, -2).is_err(), "虚拟项目拒绝（Review Focus 2）");
+        assert!(validate_move_target(&m, 9).is_err(), "镜像中不存在");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
     }
 }
 
@@ -833,8 +908,34 @@ pub fn parse_edit_value(field: &str, value: &serde_json::Value) -> Result<(Strin
             let b = value.as_bool().ok_or_else(|| "完成标记必须是布尔值".to_string())?;
             Ok(("done".to_string(), b.to_string()))
         }
-        _ => Err(format!("不支持编辑的字段：{field}（仅 title/due_date/done）")),
+        "project_id" => {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| "目标项目必须是整数 id".to_string())?;
+            if n < 0 {
+                return Err(format!("目标项目 id 不能为负：{n}"));
+            }
+            Ok(("project_id".to_string(), serde_json::json!(n).to_string()))
+        }
+        _ => Err(format!("不支持编辑的字段：{field}（仅 title/due_date/done/project_id）")),
     }
+}
+
+// M3：移动/父级目标校验（同一函数两处用）——正数 id 且存在于本地镜像。
+// 虚拟项目（id<=0，如 -2 My Open Tasks）与未知 id 一律拒绝（spec §5.3 Q5 裁定）。
+pub fn validate_move_target(mirror: &Mirror, target: i64) -> Result<(), String> {
+    if target <= 0 {
+        return Err(format!("目标项目 id 必须为正数（0/负数/虚拟项目不可选）：{target}"));
+    }
+    let known = mirror
+        .projects()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|p| p.id == target);
+    if !known {
+        return Err(format!("目标项目不存在（本地镜像没有 id {target}），先刷新一次"));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -858,6 +959,11 @@ async fn edit_task(
     let Some(old) = old else {
         return Err(format!("任务 {task_id} 不在本地镜像，无法编辑"));
     };
+    if field == "project_id" {
+        // M3：移动目标必须是镜像中存在的正数 id（拖拽/虚拟项目防线，Review Focus 2）
+        let pid = value.as_i64().ok_or_else(|| "目标项目必须是整数 id".to_string())?;
+        validate_move_target(&mirror, pid)?;
+    }
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     mirror
         .enqueue_edit(task_id, &field, old.as_deref(), &new_json, &ts)
@@ -881,4 +987,70 @@ fn discard_edits(shared: tauri::State<'_, Arc<SharedApp>>, task_id: i64) -> Resu
         trigger_mirror(&shared);
     }
     Ok(n)
+}
+
+// ---------- M3 Task 6: 新建项目 / 录入候选项目 ----------
+
+// 在线建项目（含子项目）；成功后立即拉回项目表（Q3 裁定：增量同步不拉项目，
+// 普通 trigger_mirror 后新节点要等 ≤10 分钟全量才出现——必须 projects-only 刷新）。
+// 离线/失败如实报错，绝不本地造假节点（反目标：本地不是第二真相源）。
+#[tauri::command]
+async fn create_project(
+    app: AppHandle,
+    shared: tauri::State<'_, Arc<SharedApp>>,
+    title: String,
+    parent_id: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err("项目名称不能为空".to_string());
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let (api, mirror) = {
+        let st = shared.lock().unwrap();
+        match (&st.api, &st.mirror) {
+            (Some(a), Some(m)) => (a.clone(), m.clone()),
+            _ => return Err("服务器未配置或镜像未初始化".to_string()),
+        }
+    };
+    if let Some(pid) = parent_id {
+        validate_move_target(&mirror, pid)?; // 父级=正数且在镜像中（Review Focus 2/5）
+    }
+    let row = api
+        .create_project(&title, parent_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    match refresh_projects_only(api.as_ref(), mirror.as_ref()).await {
+        Ok(_) => {
+            let _ = app.emit("mirror-updated", ()); // 树立即出现新节点
+        }
+        Err(e) => {
+            // 建成功但刷新失败：下轮同步兜底，如实留痕
+            boot_log(&data_dir, &format!("create_project: id={} refresh failed: {e}", row.id));
+        }
+    }
+    boot_log(&data_dir, &format!("create_project: id={} {}", row.id, &title.chars().take(30).collect::<String>()));
+    Ok(serde_json::json!({"id": row.id, "title": row.title}))
+}
+
+// 录入窗/建项目弹层的项目候选（轻 IPC，不复用 view_data）。
+// 只收正数 id——虚拟项目（-2 My Open Tasks，镜像真实存在）不进任何选择入口（Q5 裁定）。
+#[tauri::command]
+fn capture_projects(shared: tauri::State<'_, Arc<SharedApp>>) -> serde_json::Value {
+    let st = shared.lock().unwrap();
+    let default_title = st
+        .config
+        .as_ref()
+        .map(|c| c.default_project_title.clone())
+        .unwrap_or_default();
+    let projects: Vec<serde_json::Value> = st
+        .mirror
+        .as_ref()
+        .map(|m| m.projects().unwrap_or_default())
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| p.id > 0)
+        .map(|p| serde_json::json!({"id": p.id, "title": p.title, "parentId": p.parent_project_id}))
+        .collect();
+    serde_json::json!({"defaultTitle": default_title, "projects": projects})
 }
