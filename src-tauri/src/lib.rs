@@ -297,6 +297,12 @@ async fn try_flush_inner(app: &AppHandle, shared: &Arc<SharedApp>) {
             boot_log(&d, &format!("flush sent {} task(s): {:?}", r.sent_pairs.len(), r.sent_pairs));
         }
     }
+    if !r.retargeted.is_empty() {
+        // M3：毒行 404 重定向留痕（spec §5.4 Q1 裁定——任务不丢，改投默认项目）
+        if let Ok(d) = app.path().app_data_dir() {
+            boot_log(&d, &format!("flush retargeted {} row(s) to default project: {:?}", r.retargeted.len(), r.retargeted));
+        }
+    }
     if r.flushed > 0 {
         trigger_mirror(shared); // 补投成功即保鲜镜像（V8 无缝隙——审查 I4）
     }

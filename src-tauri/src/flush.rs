@@ -11,31 +11,53 @@ pub struct FlushResult {
     pub failed: usize,
     pub stopped: bool,
     pub sent_pairs: Vec<(i64, i64)>, // (本地 outbox id, 服务器 task id)——M1 遗留：结果可对上行
+    pub retargeted: Vec<i64>, // M3：404 毒行被重定向到默认项目的本地行 id（lib.rs bootlog）
 }
 
-pub async fn flush_once(outbox: &Outbox, api: &impl TaskCreator, project_id: i64) -> FlushResult {
+// M3：逐行投递——行自带目标项目（离线录入时所选），NULL=默认项目（旧行兼容）。
+// 唯一的停轮例外：目标项目已被服务器删除（404，探针 4 实锤）→ 重定向默认项目，
+// 立即重投同一行、本轮继续——毒行不得楔死录入主链路（spec §5.4 Q1 裁定）。
+pub async fn flush_once(outbox: &Outbox, api: &impl TaskCreator, default_project_id: i64) -> FlushResult {
     let queue = outbox.queue();
     if queue.is_empty() {
-        return FlushResult { flushed: 0, failed: 0, stopped: false, sent_pairs: vec![] };
+        return FlushResult { flushed: 0, failed: 0, stopped: false, sent_pairs: vec![], retargeted: vec![] };
     }
     let mut flushed = 0usize;
     let mut failed = 0usize;
     let mut sent_pairs = Vec::new();
+    let mut retargeted = Vec::new();
     for row in queue {
-        match api.create_task(project_id, &row.title).await {
+        let pid = row.project_id.unwrap_or(default_project_id);
+        match api.create_task(pid, &row.title).await {
             Ok(server_id) => {
                 outbox.mark_sent(row.id);
                 sent_pairs.push((row.id, server_id));
                 flushed += 1;
             }
+            Err(err) if err.status == 404 && row.project_id.is_some() => {
+                outbox.clear_project(row.id);
+                retargeted.push(row.id);
+                match api.create_task(default_project_id, &row.title).await {
+                    Ok(server_id) => {
+                        outbox.mark_sent(row.id);
+                        sent_pairs.push((row.id, server_id));
+                        flushed += 1;
+                    }
+                    Err(retry_err) => {
+                        outbox.mark_failed(row.id, &retry_err.message);
+                        failed += 1;
+                        return FlushResult { flushed, failed, stopped: true, sent_pairs, retargeted };
+                    }
+                }
+            }
             Err(err) => {
                 outbox.mark_failed(row.id, &err.message);
                 failed += 1;
-                return FlushResult { flushed, failed, stopped: true, sent_pairs };
+                return FlushResult { flushed, failed, stopped: true, sent_pairs, retargeted };
             }
         }
     }
-    FlushResult { flushed, failed, stopped: false, sent_pairs }
+    FlushResult { flushed, failed, stopped: false, sent_pairs, retargeted }
 }
 
 // 直投核心（quick_add 在线分支）：入队→直投→标记。返回 (本地 id, 模式, 服务器 id, 错误)。
@@ -78,7 +100,7 @@ mod tests {
 
     pub(crate) struct StubApi {
         pub(crate) behavior: Box<dyn Fn(i64, &str, usize) -> Result<i64, ApiError> + Send + Sync>,
-        pub(crate) created: Mutex<Vec<String>>,
+        pub(crate) created: Mutex<Vec<(i64, String)>>, // (project_id, title)
     }
 
     impl StubApi {
@@ -108,6 +130,19 @@ mod tests {
                 created: Mutex::new(vec![]),
             }
         }
+        // M3：仅对指定 project_id 返回 404（毒行重定向触发器；探针 4 实锤 404 语义）
+        pub(crate) fn fail_404_for(bad_pid: i64) -> Self {
+            StubApi {
+                behavior: Box::new(move |pid, _, n| {
+                    if pid == bad_pid {
+                        Err(ApiError { status: 404, message: format!("Vikunja 请求失败 PUT /api/v1/projects/{bad_pid}/tasks -> 404") })
+                    } else {
+                        Ok((n + 1) as i64)
+                    }
+                }),
+                created: Mutex::new(vec![]),
+            }
+        }
     }
 
     impl TaskCreator for StubApi {
@@ -118,7 +153,7 @@ mod tests {
         ) -> impl std::future::Future<Output = Result<i64, ApiError>> + Send {
             let n = {
                 let mut c = self.created.lock().unwrap();
-                c.push(title.to_string());
+                c.push((_project_id, title.to_string()));
                 c.len() - 1
             };
             let result = (self.behavior)(_project_id, title, n);
@@ -133,7 +168,7 @@ mod tests {
         let ob = Outbox::open(&path).unwrap();
         let api = StubApi::ok_all();
         let r = flush_once(&ob, &api, 3).await;
-        assert_eq!(r, FlushResult { flushed: 0, failed: 0, stopped: false, sent_pairs: vec![] });
+        assert_eq!(r, FlushResult { flushed: 0, failed: 0, stopped: false, sent_pairs: vec![], retargeted: vec![] });
         assert!(api.created.lock().unwrap().is_empty()); // api 不被调用
         ob.close();
         fs::remove_dir_all(&_dir).unwrap();
@@ -148,7 +183,7 @@ mod tests {
         let api = StubApi::ok_all();
         let r = flush_once(&ob, &api, 3).await;
         assert_eq!(r.flushed, 2);
-        assert_eq!(*api.created.lock().unwrap(), vec!["a".to_string(), "b".to_string()]); // 保序
+        assert_eq!(*api.created.lock().unwrap(), vec![(3, "a".to_string()), (3, "b".to_string())]); // 保序且都投默认项目 3
         assert_eq!(ob.counts(), crate::outbox::Counts { queue: 0, sent: 2, failed: 0 });
         ob.close();
         fs::remove_dir_all(&_dir).unwrap();
@@ -184,6 +219,77 @@ mod tests {
         assert_eq!(r.failed, 1);
         let q = ob.queue();
         assert!(q[0].error.as_deref().unwrap().contains("VIKUNJA_API_TOKEN"));
+        ob.close();
+        fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // ---------- M3 Task 3: 逐行投递＋404 重定向 ----------
+
+    #[tokio::test]
+    async fn null_row_flushes_to_default() {
+        let (_dir, path) = temp_db("nullrow");
+        let ob = Outbox::open(&path).unwrap();
+        ob.enqueue("旧行", None);
+        let api = StubApi::ok_all();
+        let r = flush_once(&ob, &api, 3).await;
+        assert_eq!(r.flushed, 1);
+        assert_eq!(*api.created.lock().unwrap(), vec![(3, "旧行".to_string())]);
+        assert!(r.retargeted.is_empty());
+        ob.close();
+        fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn row_with_project_flushes_to_it() {
+        let (_dir, path) = temp_db("pidrow");
+        let ob = Outbox::open(&path).unwrap();
+        ob.enqueue("换目标的", Some(9));
+        let api = StubApi::ok_all();
+        let r = flush_once(&ob, &api, 3).await;
+        assert_eq!(r.flushed, 1);
+        assert_eq!(*api.created.lock().unwrap(), vec![(9, "换目标的".to_string())]);
+        ob.close();
+        fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // Review Focus 4：毒行 404 → 重定向默认项目＋本轮继续，绝不楔死队列
+    #[tokio::test]
+    async fn project_404_retargets_to_default_and_continues() {
+        let (_dir, path) = temp_db("retarget");
+        let ob = Outbox::open(&path).unwrap();
+        let poisoned = ob.enqueue("毒行", Some(9)); // 目标项目已被服务器删除
+        ob.enqueue("后续录入", None);
+        let api = StubApi::fail_404_for(9);
+        let r = flush_once(&ob, &api, 3).await;
+        assert_eq!(r.flushed, 2, "毒行重定向后与后续行都投出");
+        assert_eq!(r.failed, 0);
+        assert!(!r.stopped);
+        assert_eq!(r.retargeted, vec![poisoned]);
+        let calls = api.created.lock().unwrap();
+        assert_eq!(calls.len(), 3, "毒行先试 9（404）再试 3，后续行试 3");
+        assert_eq!(calls[0], (9, "毒行".to_string()));
+        assert_eq!(calls[1], (3, "毒行".to_string()));
+        assert_eq!(calls[2], (3, "后续录入".to_string()));
+        drop(calls);
+        assert_eq!(ob.counts(), crate::outbox::Counts { queue: 0, sent: 2, failed: 0 });
+        ob.close();
+        fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_404_failure_stops_round_unchanged() {
+        let (_dir, path) = temp_db("non404stop");
+        let ob = Outbox::open(&path).unwrap();
+        ob.enqueue("毒行", Some(9));
+        ob.enqueue("后续", None);
+        let api = StubApi::fail_401(); // 非 404：不做重定向，停轮语义与旧一致
+        let r = flush_once(&ob, &api, 3).await;
+        assert_eq!(r.flushed, 0);
+        assert_eq!(r.failed, 1);
+        assert!(r.stopped);
+        assert!(r.retargeted.is_empty(), "非 404 不重定向");
+        let q = ob.queue();
+        assert_eq!(q.len(), 2, "后续行保持 pending");
         ob.close();
         fs::remove_dir_all(&_dir).unwrap();
     }
