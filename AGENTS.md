@@ -12,15 +12,17 @@
   SQLite 收件箱（outbox），60s 轮询自动补投。设计文档：`docs/superpowers/specs/2026-12-04-vk-local-m0-design.md`
 - **M1（已交付，2026-12-10）**：本地只读镜像，托盘「查看任务…」离线浏览——按时间六组（待同步⏳/逾期/今天/明天/以后/无日期）或按项目树（父项目聚合后代）。独立 60s 同步任务（增量优先、语法失败退化全量、每 600s 全量对账），失败不影响录入补投。设计文档：`docs/superpowers/specs/2026-12-10-m1-local-mirror-design.md`
 - **M2（已交付，2026-12-10）**：双向同步——查看窗离线可编辑（完成/改期/改标题/放弃修改），本地 editlog op 队列秒级生效显示；同步引擎每字段三方合并（base vs 本地新值 vs 服务器现值，时间戳后者胜、2s 内偏差归本地），有未推 op 强制全量拉取（绝不盲推），`POST /api/v1/tasks/{id}` 全三字段推送（省略 due_date＝显式清空——实测）。设计文档：`docs/superpowers/specs/2026-12-10-m2-bidirectional-sync-design.md`
+- **M3（已交付，2026-12-11）**：客户端能力补全——主页面新建项目（含子项目，在线直建＋projects-only 即时刷新树）；快速录入可选目标项目（树形缩进下拉、每次唤出回默认、outbox 行带 project_id、目标被删 404 自动重定向默认项目防楔死）；任务拖拽换项目（editlog `project_id` op，离线可移联网推送、拖错可放弃回滚）；WebView2 右键菜单三窗去除；托盘图标统一为应用图标。设计文档：`docs/superpowers/specs/2026-12-10-m3-client-capabilities-design.md`
 
 ## 已定决策（不要重新讨论）
 
 | 决策 | 内容 |
 |---|---|
+| **项目身份（2026-12-10 重新确定，北极星）** | 后台在 NAS，自带 web 前端（只能在线）；vk-local 客户端＝通过后台 API **完全替代自带 web**（在线能力对齐），同时叠加离线使用、与 QQ 机器人协同等 web 做不到的能力。后续里程碑按需逐步对齐 web 能力 |
 | 技术栈 | **迁移定案（2026-12-09，[ADR-0001](docs/adr/0001-tech-stack-electron-vs-tauri.md) Accepted）**：Electron → Tauri v2 + rusqlite。spike 全门槛过线（专用内存 37 vs 97MB、安装包 2.17MiB vs 124MB、冷启动 ≤1.1s，用户确认手感）。迁移进行中：壳层重写（托盘/热键/窗口/SQLite→rusqlite 命令）、界面平移（contextBridge→invoke）、JS 逻辑按耦合度逐模块定去留。Electron 坑账行保留作历史参考 |
 | M0 范围 | 只做「记」：托盘/快捷键/录入窗/outbox 补投；不做离线查看（M1）、不做离线编辑（M2） |
 | 真相源 | **NAS Vikunja 是唯一权威**，本地 outbox 只是待发队列，绝不变成第二真相源 |
-| 默认项目 | 录入目标固定 `Inbox/Ideas`（与 pm CLI、QQ 秘书同一约定） |
+| 默认项目 | 录入目标**默认** `Inbox/Ideas`（与 pm CLI、QQ 秘书同一约定）；M3 起快速录入可选其他项目，但**每次唤出录入窗回默认**（防静默错投） |
 | 重复投递 | M0 接受极端情况重投一条（服务器入库但响应丢失），不去重 |
 | 快捷键 | 固定 `Alt+Shift+V`（M0 不做自定义） |
 | **禁止事项** | **禁止用 Syncthing 同步任何 SQLite 文件**：运行中库文件同步 = 损坏/冲突副本/数据分裂（三次论证过，见设计文档与对话记录）。本地↔服务器只走 REST API |
@@ -45,13 +47,15 @@
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
 
-- 建项目 `PUT /api/v1/projects`（**可带 parent_project_id**，vk-local=id 5、个人研发=id 2）；建任务 `PUT /api/v1/projects/{id}/tasks`；**更新任务 `POST /api/v1/tasks/{id}`**
+- 建项目 `PUT /api/v1/projects`（**可带 parent_project_id**，vk-local=id 5、个人研发=id 2；2026-12-11 探针实锤：返回 **201**、回显 id，顶级回显 `parent_project_id: 0` 非 null）；建任务 `PUT /api/v1/projects/{id}/tasks`；**更新任务 `POST /api/v1/tasks/{id}`**
 - **建任务返回 201 Created（非 200）**（2026-12-10 验收实测）：成功判定必须按 2xx 族——`status != 200` 判定会把成功当失败，补投循环无限重投（曾实锤堆出重复任务）
 - 列任务 `GET /api/v1/tasks`（v2.8 没有 `/tasks/all`），参数 `filter`（如 `done = false`）、`s`（搜索）、`page`/`per_page=50`；tasks 端点分页正常（超界页返回 `[]`）
 - **列项目 `GET /api/v1/projects` 的虚拟项目 My Open Tasks（id=-2）每页都混入**（2026-12-10 实测 page=2/3 均返回 `[-2]`，空页永不出现）——分页终止必须用「当页不满 per_page」＋按 id 去重，**不能用空页终止**（曾实锤导致翻满 200 页、UNIQUE 炸库、全量同步永失败）
 - `s=` 与 `filter=` 官方明确不能同请求组合
 - **顶级项目 parent_project_id 是 0 而非 null**（GET /projects 实测；树构建 null/0 都视作根）。2026-12-10 QQ 秘书端因只判 null 而解析必 miss → ensure 整棵重建 个人研发/vk-local（重复项目树事故）——vk-local 应用侧无责（从不创建项目），服务器已清理：M2 记录（task 45）移回 id 2/5 老树后删除 id 7/8。秘书修复在 vikunja-pm 4e585eb（isRoot 同时接受 null/0，测试钉住 0 形状）。**NAS 上部署的秘书副本需同步此修复，否则还会复发**
 - **更新任务 `POST /api/v1/tasks/{id}` 部分字段语义（2026-12-10 实测）**：只发 `title`/`done` 各自生效、双字段单请求亦生效；**但省略 `due_date` = 显式清空**（其它字段省略不变）——推送载荷必须带全三字段（镜像行打底＋op 覆盖）。`due_date: null` 清除生效，服务器回显零日期占位；`+08:00` 值会被服务器归一化为 UTC `Z` 存储
+- **`POST /api/v1/tasks/{id}` 带 `project_id` = 挪任务（2026-12-11 探针实锤）**：全四字段单请求生效、响应回显新 project_id、GET 复核已挪；**省略 project_id = 项目不变**（与 title 同语义，非 due_date 的清空语义）——M3 推送载荷恒带四字段
+- **向不存在的项目建任务 `PUT /api/v1/projects/{不存在id}/tasks` → 404**（2026-12-11 探针实锤）——flush 据此做毒行重定向（改投默认项目，防楔死录入主链路）
 - **服务器时钟略快于本机（2026-12-10 验收实锤）**：本地刚做的编辑在同秒比较中会被判负丢弃——合并引擎带 2s 偏差容忍窗（本地 ts+2s ≥ 服务器 updated 即本地胜）
 - `POST /api/v1/tasks/{不存在id}` → 404；`DELETE /api/v1/tasks/{id}` → 200（客户端 404 = 丢 op 清镜像行并落 bootlog）
 - due 日期约定存 `<YYYY-MM-DD> T00:00:00+08:00`（上海零点）；**显示**要用日历日换算（UTC 截断会偏一天，踩过）
