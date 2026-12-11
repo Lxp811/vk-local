@@ -13,7 +13,8 @@
 - **M1（已交付，2026-12-10）**：本地只读镜像，托盘「查看任务…」离线浏览——按时间六组（待同步⏳/逾期/今天/明天/以后/无日期）或按项目树（父项目聚合后代）。独立 60s 同步任务（增量优先、语法失败退化全量、每 600s 全量对账），失败不影响录入补投。设计文档：`docs/superpowers/specs/2026-12-10-m1-local-mirror-design.md`
 - **M2（已交付，2026-12-10）**：双向同步——查看窗离线可编辑（完成/改期/改标题/放弃修改），本地 editlog op 队列秒级生效显示；同步引擎每字段三方合并（base vs 本地新值 vs 服务器现值，时间戳后者胜、2s 内偏差归本地），有未推 op 强制全量拉取（绝不盲推），`POST /api/v1/tasks/{id}` 全三字段推送（省略 due_date＝显式清空——实测）。设计文档：`docs/superpowers/specs/2026-12-10-m2-bidirectional-sync-design.md`
 - **M3（已交付，2026-12-11 真机验收全过）**：客户端能力补全——主页面新建项目（含子项目，在线直建＋projects-only 即时刷新树）；快速录入可选目标项目（树形缩进下拉、每次唤出回默认、outbox 行带 project_id、目标被删 404 自动重定向默认项目防楔死）；任务拖拽换项目（editlog `project_id` op，离线可移联网推送、拖错可放弃回滚；**Windows 下 view 窗 `dragDropEnabled:false`——HTML5 拖放的前置开关，Tauri 坑账见下**）；WebView2 右键菜单三窗去除；托盘图标统一为应用图标。设计文档：`docs/superpowers/specs/2026-12-10-m3-client-capabilities-design.md`
-- **M3.1（增补，2026-12-11 实施中）**：右键菜单与任务删除——验收反馈转入：任务行右键＝增加任务＋删除任务、空白右键＝增加任务（呼出快录窗＋预选项目）；删除仅在线＋确认（服务器不可恢复）。设计文档：`docs/superpowers/specs/2026-12-11-m31-context-delete-design.md`
+- **M3.1（已交付，2026-12-11 用户验收通过）**：右键菜单与任务删除——任务行右键＝增加任务＋删除任务、空白右键＝增加任务（呼出快录窗＋预选项目）；删除仅在线＋确认（服务器不可恢复）；右键高亮待删项。设计文档：`docs/superpowers/specs/2026-12-11-m31-context-delete-design.md`
+- **M3.2（已实现 2026-12-11，真机验收待用户复核）**：view 窗 To Do 化——双标签退役，常驻侧栏（我的一天/计划内/全部＋项目树＋「＋」新建项目）、蓝渐变头图、日期分区、⏳（琥珀）/已完成（划线）沉底分区、底部常驻「＋ 添加任务」（项目视图=当前项目、智能清单=默认项目）；view_data 加 defaultProjectId；grouping.mjs 未动（七组全用）。主题明暗延后（用户裁定优先级不高），重要/已完成智能清单/搜索延后（镜像无 done 行无 priority）。设计文档：`docs/superpowers/specs/2026-12-11-m32-todo-style-view-design.md`
 
 ## 已定决策（不要重新讨论）
 
