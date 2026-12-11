@@ -432,6 +432,69 @@ document.addEventListener("dragend", clearDropHints);
 document.addEventListener("dragover", (e) => e.preventDefault());
 document.addEventListener("drop", (e) => e.preventDefault());
 
+// ---------- 右键菜单（M3.1：增加任务 / 删除任务，按上下文显隐） ----------
+
+let ctxTaskId = null;      // 右键落在任务行上时的任务 id（删除用）
+let ctxProjectId = null;   // 增加任务的预选项目（null=默认项目）
+
+function hideCtxMenu() {
+  $("ctxMenu").hidden = true;
+}
+
+document.addEventListener("contextmenu", (e) => {
+  e.preventDefault(); // 原生菜单保持屏蔽（决策修订：自定义菜单接管）
+  const item = e.target.closest(".item[data-id]");
+  const inList = !!e.target.closest("#timeView, #projTasks");
+  if (!inList) {
+    hideCtxMenu(); // 工具条/项目树：保持无菜单
+    return;
+  }
+  ctxTaskId = item ? Number(item.dataset.id) : null;
+  if (item) {
+    ctxProjectId = Number(item.dataset.project); // 任务行右键：预选该任务所在项目
+  } else if (view === "project" && selectedProject != null) {
+    ctxProjectId = selectedProject; // 项目视图空白：预选当前选中项目
+  } else {
+    ctxProjectId = null; // 时间视图：默认项目
+  }
+  $("ctxDel").hidden = !ctxTaskId;
+  const menu = $("ctxMenu");
+  menu.hidden = false;
+  const mw = menu.offsetWidth || 140;
+  const mh = menu.offsetHeight || 74;
+  menu.style.left = `${Math.min(e.clientX, window.innerWidth - mw - 4)}px`;
+  menu.style.top = `${Math.min(e.clientY, window.innerHeight - mh - 4)}px`;
+});
+
+document.addEventListener("mousedown", (e) => {
+  if (!e.target.closest("#ctxMenu")) hideCtxMenu();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideCtxMenu();
+});
+
+$("ctxAdd").addEventListener("click", () => {
+  hideCtxMenu();
+  invoke("open_quickadd", { projectId: ctxProjectId });
+});
+
+$("ctxDel").addEventListener("click", async () => {
+  const id = ctxTaskId;
+  hideCtxMenu();
+  if (id == null) return;
+  const t = data.tasks.find((x) => x.id === id);
+  const title = t?.title || `#${id}`;
+  // 删除不可恢复，确认后才发（用户裁定：在线才允许，删前确认）
+  if (!window.confirm(`删除任务「${title}」？服务器端不可恢复。`)) return;
+  try {
+    await invoke("delete_task", { taskId: id });
+    await pull(); // 本地行已清，立即反映
+  } catch (e) {
+    window.alert?.(String(e)); // 离线/失败如实报错，任务保留
+  }
+});
+
 // ---------- 装配 ----------
 
 async function pull() {

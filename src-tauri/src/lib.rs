@@ -623,7 +623,7 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             quick_add, get_config, save_config, counts, view_data, refresh_mirror, edit_task, discard_edits,
-            create_project, capture_projects
+            create_project, capture_projects, delete_task, open_quickadd
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -987,6 +987,69 @@ fn discard_edits(shared: tauri::State<'_, Arc<SharedApp>>, task_id: i64) -> Resu
         trigger_mirror(&shared);
     }
     Ok(n)
+}
+
+// ---------- M3.1: 删除任务 / 右键呼出快录 ----------
+
+// 在线删除任务（用户裁定：离线不允许，删前确认在 UI 层）。
+// 2xx=已删；404=服务器本无此任务（他人已删）→ 本地照样清理；其余错误如实上抛。
+#[tauri::command]
+async fn delete_task(
+    app: AppHandle,
+    shared: tauri::State<'_, Arc<SharedApp>>,
+    task_id: i64,
+) -> Result<bool, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let api = {
+        let st = shared.lock().unwrap();
+        st.api.as_ref().cloned()
+    };
+    let Some(api) = api else {
+        return Err("离线无法删除任务（服务器未连接）".to_string());
+    };
+    let (mirror, title_hint) = {
+        let st = shared.lock().unwrap();
+        let m = st.mirror.as_ref().ok_or_else(|| "镜像未初始化".to_string())?.clone();
+        let hint = m
+            .task_row(task_id)
+            .map(|r| r.title)
+            .unwrap_or_else(|| format!("#{}", task_id));
+        (m, hint)
+    };
+    let result = api.delete_task(task_id).await;
+    let already_gone = matches!(&result, Err(e) if e.status == 404);
+    if let Err(e) = &result {
+        if !already_gone {
+            return Err(e.to_string()); // 401/403/网络等：任务保留，不误删
+        }
+    }
+    // 服务器已无此任务（无论刚删还是本无）：本地行＋op 一并清（M2 既有清理路径）
+    mirror.delete_task_with_ops(task_id);
+    trigger_mirror(&shared);
+    boot_log(
+        &data_dir,
+        &format!(
+            "delete task {} ({}): {}",
+            task_id,
+            &title_hint.chars().take(30).collect::<String>(),
+            if already_gone { "server 404, local cleaned" } else { "deleted" }
+        ),
+    );
+    Ok(true)
+}
+
+// 右键「增加任务」：显示＋聚焦快录窗（非 toggle：已可见时只聚焦），并广播预选项目。
+// 预选一次三态：任务行右键=该任务所在项目；项目视图空白=当前选中项目；时间视图=无预选（默认）。
+#[tauri::command]
+fn open_quickadd(app: AppHandle, project_id: Option<i64>) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("quickadd") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        if let Some(pid) = project_id {
+            let _ = app.emit_to("quickadd", "capture-preset", pid);
+        }
+    }
+    Ok(())
 }
 
 // ---------- M3 Task 6: 新建项目 / 录入候选项目 ----------

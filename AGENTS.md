@@ -12,7 +12,8 @@
   SQLite 收件箱（outbox），60s 轮询自动补投。设计文档：`docs/superpowers/specs/2026-12-04-vk-local-m0-design.md`
 - **M1（已交付，2026-12-10）**：本地只读镜像，托盘「查看任务…」离线浏览——按时间六组（待同步⏳/逾期/今天/明天/以后/无日期）或按项目树（父项目聚合后代）。独立 60s 同步任务（增量优先、语法失败退化全量、每 600s 全量对账），失败不影响录入补投。设计文档：`docs/superpowers/specs/2026-12-10-m1-local-mirror-design.md`
 - **M2（已交付，2026-12-10）**：双向同步——查看窗离线可编辑（完成/改期/改标题/放弃修改），本地 editlog op 队列秒级生效显示；同步引擎每字段三方合并（base vs 本地新值 vs 服务器现值，时间戳后者胜、2s 内偏差归本地），有未推 op 强制全量拉取（绝不盲推），`POST /api/v1/tasks/{id}` 全三字段推送（省略 due_date＝显式清空——实测）。设计文档：`docs/superpowers/specs/2026-12-10-m2-bidirectional-sync-design.md`
-- **M3（已实现 2026-12-11，真机验收待用户复核）**：客户端能力补全——主页面新建项目（含子项目，在线直建＋projects-only 即时刷新树）；快速录入可选目标项目（树形缩进下拉、每次唤出回默认、outbox 行带 project_id、目标被删 404 自动重定向默认项目防楔死）；任务拖拽换项目（editlog `project_id` op，离线可移联网推送、拖错可放弃回滚；**Windows 下 view 窗 `dragDropEnabled:false`——HTML5 拖放的前置开关，Tauri 坑账见下**）；WebView2 右键菜单三窗去除；托盘图标统一为应用图标。设计文档：`docs/superpowers/specs/2026-12-10-m3-client-capabilities-design.md`
+- **M3（已交付，2026-12-11 真机验收全过）**：客户端能力补全——主页面新建项目（含子项目，在线直建＋projects-only 即时刷新树）；快速录入可选目标项目（树形缩进下拉、每次唤出回默认、outbox 行带 project_id、目标被删 404 自动重定向默认项目防楔死）；任务拖拽换项目（editlog `project_id` op，离线可移联网推送、拖错可放弃回滚；**Windows 下 view 窗 `dragDropEnabled:false`——HTML5 拖放的前置开关，Tauri 坑账见下**）；WebView2 右键菜单三窗去除；托盘图标统一为应用图标。设计文档：`docs/superpowers/specs/2026-12-10-m3-client-capabilities-design.md`
+- **M3.1（增补，2026-12-11 实施中）**：右键菜单与任务删除——验收反馈转入：任务行右键＝增加任务＋删除任务、空白右键＝增加任务（呼出快录窗＋预选项目）；删除仅在线＋确认（服务器不可恢复）。设计文档：`docs/superpowers/specs/2026-12-11-m31-context-delete-design.md`
 
 ## 已定决策（不要重新讨论）
 
@@ -24,6 +25,8 @@
 | 真相源 | **NAS Vikunja 是唯一权威**，本地 outbox 只是待发队列，绝不变成第二真相源 |
 | 默认项目 | 录入目标**默认** `Inbox/Ideas`（与 pm CLI、QQ 秘书同一约定）；M3 起快速录入可选其他项目，但**每次唤出录入窗回默认**（防静默错投） |
 | 重复投递 | M0 接受极端情况重投一条（服务器入库但响应丢失），不去重 |
+| 右键入口（2026-12-11 修订） | 原「功能入口永不放右键」**由用户修订**：view 窗右键＝自定义上下文菜单（增加任务/删除任务，按上下文显隐）；原生 WebView2 菜单保持屏蔽；quick-add/settings 仍无右键菜单 |
+| 任务删除（M3.1 起） | 仅在线允许（离线报错不误删）；删前 `confirm` 确认（Vikunja 服务器不可恢复）；`DELETE /api/v1/tasks/{id}` 404＝服务器本无此任务→照常清本地行＋op |
 | 快捷键 | 固定 `Alt+Shift+V`（M0 不做自定义） |
 | **禁止事项** | **禁止用 Syncthing 同步任何 SQLite 文件**：运行中库文件同步 = 损坏/冲突副本/数据分裂（三次论证过，见设计文档与对话记录）。本地↔服务器只走 REST API |
 | 打包 | 日常跑：托盘常驻的 `src-tauri\target\debug\vk-local.exe`（或 `pnpm dev`）；安装包 `pnpm dist`（tauri build → NSIS） |

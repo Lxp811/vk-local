@@ -190,6 +190,26 @@
       #projPop button:hover { background: #35406a; }
       #projPop #projErr { color: #e07a7a; font-size: 12px; min-height: 14px; }
       .tree-label.drop-hint { outline: 1px dashed #4a72d6; background: #35406a; }
+      /* M3.1：自定义右键菜单（原生菜单保持屏蔽） */
+      #ctxMenu {
+        position: fixed;
+        z-index: 20;
+        background: #232a38;
+        border: 1px solid #39415a;
+        border-radius: 8px;
+        padding: 4px;
+        min-width: 132px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      }
+      .ctx-item {
+        padding: 6px 12px;
+        font-size: 13px;
+        border-radius: 5px;
+        cursor: pointer;
+        color: #e8eaf0;
+      }
+      .ctx-item:hover { background: #35406a; }
+      .ctx-item.danger:hover { background: #5a2a35; color: #e07a7a; }
     </style>
     <script type="module" src="./view.js"></script>
   </head>
@@ -221,6 +241,10 @@
       <select id="projParent"></select>
       <div class="row"><button id="projSave">保存</button><button id="projCancel">取消</button></div>
       <div id="projErr"></div>
+    </div>
+    <div id="ctxMenu" hidden>
+      <div class="ctx-item" id="ctxAdd">增加任务</div>
+      <div class="ctx-item danger" id="ctxDel" hidden>删除任务</div>
     </div>
     <script>document.addEventListener("contextmenu", (e) => e.preventDefault());</script>
   </body>

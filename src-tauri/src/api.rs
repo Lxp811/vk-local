@@ -642,6 +642,20 @@ mod m2_tests {
 // ---------- M2 Task 1: 更新任务端点（POST /api/v1/tasks/{id}，live 已验证部分字段语义） ----------
 
 impl<T: Transport> VikunjaApi<T> {
+    // M3.1：删除任务。2xx=已删；404 保留状态码（含义=服务器本无此任务，命令层据此照常清本地）。
+    pub async fn delete_task(&self, id: i64) -> Result<(), ApiError> {
+        let path = format!("/api/v1/tasks/{id}");
+        let resp = self
+            .http
+            .send("DELETE", &self.url(&path), &self.token, None)
+            .await
+            .map_err(|e| ApiError { status: 0, message: e })?;
+        if !is_success(resp.status) {
+            return Err(friendly_error(resp.status, "DELETE", &path, &resp.body));
+        }
+        Ok(())
+    }
+
     // M3：建项目（含子项目）。顶级 parent_project_id 发 0（服务器顶级即 0——AGENTS.md 实锤）。
     // 探针 3（2026-12-11）：返回 201，回显 id 与 parent_project_id。
     pub async fn create_project(
@@ -853,6 +867,42 @@ mod m3_project_tests {
         let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 401, body: String::new() }));
         let api = VikunjaApi::new("http://x", "bad", stub);
         let err = api.create_project("x", None).await.unwrap_err();
+        assert_eq!(err.to_string(), "Vikunja 认证失败：检查 VIKUNJA_API_TOKEN");
+    }
+
+    // ---------- M3.1: 删除任务 ----------
+
+    #[tokio::test]
+    async fn delete_task_sends_delete_and_ok_on_2xx() {
+        let stub = Stub::new(|_m, u, _b| {
+            if u.contains("/api/v1/tasks/42") {
+                ok(r#"{"id":42}"#)
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        api.delete_task(42).await.unwrap();
+        let calls = api.http.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "DELETE");
+        assert_eq!(calls[0].1, "http://x/api/v1/tasks/42");
+        assert!(calls[0].3.contains("t"), "token 在位");
+    }
+
+    // 404 保留状态码给命令层裁决（服务器本无此任务 → 本地照样清理），文案走通用句式
+    #[tokio::test]
+    async fn delete_task_404_keeps_status() {
+        let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 404, body: String::new() }));
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let err = api.delete_task(42).await.unwrap_err();
+        assert_eq!(err.status, 404);
+    }
+
+    #[tokio::test]
+    async fn delete_task_401_matches_convention() {
+        let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 401, body: String::new() }));
+        let api = VikunjaApi::new("http://x", "bad", stub);
+        let err = api.delete_task(42).await.unwrap_err();
         assert_eq!(err.to_string(), "Vikunja 认证失败：检查 VIKUNJA_API_TOKEN");
     }
 }

@@ -3,6 +3,7 @@
 // 秒记工具粘住上次目标=静默错投风险）；提交带 projectId（默认项不带）。
 const { invoke } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
+const { listen } = window.__TAURI__.event;
 
 const input = document.getElementById("t");
 const select = document.getElementById("p");
@@ -37,6 +38,21 @@ async function loadProjects() {
     select.innerHTML = `<option value="">默认项目</option>`;
   }
   select.value = ""; // 每次唤出回默认（Review Focus 3）
+  applyPreset(); // M3.1：右键「增加任务」的预选一次性覆盖（防竞态：事件先到时在此落地）
+}
+
+// M3.1：view 窗右键「增加任务」→ open_quickadd 广播的预选项目（一次性；下次唤出仍回默认）
+let pendingPreset = null;
+listen("capture-preset", ({ payload }) => {
+  pendingPreset = Number(payload);
+  applyPreset();
+});
+
+function applyPreset() {
+  if (pendingPreset == null) return;
+  if (!select.querySelector(`option[value="${pendingPreset}"]`)) return; // 候选未就绪/项目不在表：静默落默认
+  select.value = String(pendingPreset);
+  pendingPreset = null;
 }
 
 function escapeHtml(s) {
