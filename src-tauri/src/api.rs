@@ -642,6 +642,36 @@ mod m2_tests {
 // ---------- M2 Task 1: 更新任务端点（POST /api/v1/tasks/{id}，live 已验证部分字段语义） ----------
 
 impl<T: Transport> VikunjaApi<T> {
+    // M3：建项目（含子项目）。顶级 parent_project_id 发 0（服务器顶级即 0——AGENTS.md 实锤）。
+    // 探针 3（2026-12-11）：返回 201，回显 id 与 parent_project_id。
+    pub async fn create_project(
+        &self,
+        title: &str,
+        parent_project_id: Option<i64>,
+    ) -> Result<ProjectRow, ApiError> {
+        let path = "/api/v1/projects";
+        let body = serde_json::json!({
+            "title": title,
+            "parent_project_id": parent_project_id.unwrap_or(0),
+        })
+        .to_string();
+        let resp = self
+            .http
+            .send("PUT", &self.url(path), &self.token, Some(body))
+            .await
+            .map_err(|e| ApiError { status: 0, message: e })?;
+        if !is_success(resp.status) {
+            return Err(friendly_error(resp.status, "PUT", path, &resp.body));
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&resp.body).map_err(|e| ApiError { status: 0, message: e.to_string() })?;
+        Ok(ProjectRow {
+            id: v["id"].as_i64().unwrap_or(0),
+            title: v["title"].as_str().unwrap_or_default().to_string(),
+            parent_project_id: v["parent_project_id"].as_i64(),
+        })
+    }
+
     pub async fn update_task(&self, id: i64, payload: &serde_json::Value) -> Result<TaskRow, ApiError> {
         let path = format!("/api/v1/tasks/{id}");
         let resp = self
@@ -770,5 +800,59 @@ impl<T: Transport> TaskFetcher for VikunjaApi<T> {
 impl<V: TaskFetcher + ?Sized> TaskFetcher for Arc<V> {
     fn get_task(&self, id: i64) -> impl std::future::Future<Output = Result<TaskRow, ApiError>> + Send {
         V::get_task(self.as_ref(), id)
+    }
+}
+
+// ---------- M3 Task 5: 建项目 ----------
+
+#[cfg(test)]
+mod m3_project_tests {
+    use super::tests::{ok, Stub};
+    use super::*;
+
+    #[tokio::test]
+    async fn create_project_puts_title_and_parent() {
+        let stub = Stub::new(|_m, _u, _b| ok(r#"{"id":12,"title":"x","parent_project_id":7}"#));
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let p = api.create_project("x", Some(7)).await.unwrap();
+        assert_eq!(p.id, 12);
+        assert_eq!(p.title, "x");
+        assert_eq!(p.parent_project_id, Some(7));
+        let calls = api.http.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "PUT");
+        assert_eq!(calls[0].1, "http://x/api/v1/projects");
+        let body: serde_json::Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({"title": "x", "parent_project_id": 7}));
+    }
+
+    // 顶级发 0（服务器顶级项目 parent 即 0——AGENTS.md 实锤；探针 3 回显亦 0）
+    #[tokio::test]
+    async fn create_project_top_level_sends_zero_parent() {
+        let stub = Stub::new(|_m, _u, _b| ok(r#"{"id":12,"title":"x","parent_project_id":0}"#));
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let p = api.create_project("x", None).await.unwrap();
+        assert_eq!(p.parent_project_id, Some(0), "回显 0 原样解析（与 list_projects 同形）");
+        let calls = api.http.calls.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(calls[0].2.as_ref().unwrap()).unwrap();
+        assert_eq!(body["parent_project_id"], serde_json::json!(0));
+    }
+
+    // 探针 3 实锤：建项目返回 201（2xx 族判定覆盖）
+    #[tokio::test]
+    async fn create_project_accepts_201() {
+        let stub = Stub::new(|_m, _u, _b| {
+            Some(Resp { status: 201, body: r#"{"id":9,"title":"vk-local 验收-探针A"}"#.to_string() })
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let p = api.create_project("vk-local 验收-探针A", None).await.unwrap();
+        assert_eq!(p.id, 9);
+    }
+
+    #[tokio::test]
+    async fn create_project_401_matches_convention() {
+        let stub = Stub::new(|_m, _u, _b| Some(Resp { status: 401, body: String::new() }));
+        let api = VikunjaApi::new("http://x", "bad", stub);
+        let err = api.create_project("x", None).await.unwrap_err();
+        assert_eq!(err.to_string(), "Vikunja 认证失败：检查 VIKUNJA_API_TOKEN");
     }
 }

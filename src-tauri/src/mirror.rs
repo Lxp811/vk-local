@@ -474,6 +474,18 @@ async fn m1_sync_inner<T: crate::api::Transport>(
 
 const NOW_EPOCH_FALLBACK: &str = "0";
 
+// M3：projects-only 轻量刷新（建项目成功后立即让树看见新节点）——只拉项目表，
+// 不动任务表与水位（增量/全量节奏不受影响，spec §5.3 Q3 裁定）。
+pub async fn refresh_projects_only<T: crate::api::Transport>(
+    api: &crate::api::VikunjaApi<T>,
+    mirror: &Mirror,
+) -> Result<usize, String> {
+    let projects = api.list_projects().await.map_err(|e| e.to_string())?;
+    let n = projects.len();
+    mirror.replace_projects(&projects).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;
@@ -1918,6 +1930,33 @@ mod push_tests {
     fn field_value_of_reads_project_id() {
         let r = tr(5, "A", "u", false);
         assert_eq!(field_value_of(&r, "project_id"), Some("3".to_string()));
+    }
+
+    // ---------- M3 Task 5: projects-only 轻量刷新 ----------
+
+    #[tokio::test]
+    async fn refresh_projects_only_replaces_table_without_touching_watermarks() {
+        let (_d, m) = temp("projrefresh");
+        m.upsert_tasks(&[tr(5, "A", "u", false)], "f").unwrap();
+        m.meta_set("last_full_sync", "123");
+        m.meta_set("last_inc_sync", "456");
+        let stub = MiniStub::new(|u| {
+            if u.contains("/api/v1/projects") {
+                Some(Ok(r#"[{"id":5,"title":"P5","parent_project_id":null},{"id":-2,"title":"My Open Tasks","parent_project_id":null}]"#.to_string()))
+            } else {
+                None
+            }
+        });
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let n = refresh_projects_only(&api, &m).await.unwrap();
+        assert_eq!(n, 2);
+        let ps = m.projects().unwrap();
+        assert_eq!(ps.len(), 2, "项目表替换完成");
+        assert_eq!(m.meta_get("last_full_sync").as_deref(), Some("123"), "水位不动");
+        assert_eq!(m.meta_get("last_inc_sync").as_deref(), Some("456"));
+        assert_eq!(m.task_row(5).unwrap().title, "A", "任务表不动");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
     }
 
     #[test]
