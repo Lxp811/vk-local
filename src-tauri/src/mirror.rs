@@ -166,6 +166,13 @@ impl Mirror {
     }
 
     pub fn view_rows(&self) -> rusqlite::Result<Vec<ViewRow>> {
+        // 项目 map 先取（conn 锁不可重入：with_conn 内再调 self.projects() 会死锁）
+        let proj_map: std::collections::HashMap<i64, String> = self
+            .projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.title))
+            .collect();
         let mut rows = self.view_rows_base()?;
         // editlog overlay：collapse 后最新 op 覆盖显示值 + edited/done_pending 标记
         let ops = self.pending_ops()?;
@@ -194,6 +201,14 @@ impl Mirror {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&o.new_value) {
                                 if v.as_bool().unwrap_or(false) {
                                     row.done_pending = true;
+                                }
+                            }
+                        }
+                        "project_id" => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&o.new_value) {
+                                if let Some(n) = v.as_i64() {
+                                    row.project_id = n;
+                                    row.project_title = proj_map.get(&n).cloned();
                                 }
                             }
                         }
@@ -1146,6 +1161,14 @@ impl Mirror {
                         Err(_) => None,
                     }
                 }
+                "project_id" => {
+                    let v: Result<i64, _> =
+                        conn.query_row("SELECT project_id FROM mirror_tasks WHERE id = ?1", [task_id], |r| r.get(0));
+                    match v {
+                        Ok(n) => Some(Some(n.to_string())),
+                        Err(_) => None,
+                    }
+                }
                 _ => None,
             }
         })
@@ -1386,6 +1409,7 @@ fn is_noop_edit(field: &str, v: &serde_json::Value, base: &crate::api::TaskRow) 
             new_norm == norm_due(base.due_date.as_deref())
         }
         "done" => v.as_bool().map(|b| b == base.done).unwrap_or(false),
+        "project_id" => v.as_i64().map(|x| x == base.project_id).unwrap_or(false),
         _ => false,
     }
 }
@@ -1594,11 +1618,12 @@ mod push_tests {
         let calls = upd.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/api/v1/tasks/5");
-        // 全三字段载荷（镜像行打底 + op 覆盖；live 实锤：省略 due_date = 显式清空）
+        // 全四字段载荷（镜像行打底 + op 覆盖；live 实锤：省略 due_date = 显式清空；
+        // M3 起恒带 project_id——spec §5.2 裁定，探针 2 实锤省略 project_id=不变但仍恒带最稳）
         let body: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"title": "B", "due_date": "0001-01-01T00:00:00Z", "done": false})
+            serde_json::json!({"title": "B", "due_date": "0001-01-01T00:00:00Z", "done": false, "project_id": 3})
         );
         assert_eq!(out.pushed, 1);
         assert!(out.push_failed.is_none());
@@ -1886,6 +1911,102 @@ mod push_tests {
         m.close();
         std::fs::remove_dir_all(&_d).unwrap();
     }
+
+    // ---------- M3 Task 4: project_id op（拖拽换项目） ----------
+
+    #[test]
+    fn field_value_of_reads_project_id() {
+        let r = tr(5, "A", "u", false);
+        assert_eq!(field_value_of(&r, "project_id"), Some("3".to_string()));
+    }
+
+    #[test]
+    fn view_rows_overlay_applies_project_move() {
+        let (_d, m) = temp("moveoverlay");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "A".into(), due_date: None, updated: "u".into(), done: false }], "f").unwrap();
+        m.replace_projects(&[
+            ProjectRow { id: 3, title: "旧项目".to_string(), parent_project_id: None },
+            ProjectRow { id: 5, title: "新项目".to_string(), parent_project_id: None },
+        ]).unwrap();
+        m.enqueue_edit(5, "project_id", Some("3"), "5", "2026-12-10T01:00:00Z").unwrap();
+        let rows = m.view_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project_id, 5, "overlay 换目标项目");
+        assert_eq!(rows[0].project_title.as_deref(), Some("新项目"), "标题按新项目重查");
+        assert!(rows[0].edited);
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn noop_project_move_filtered() {
+        let (_d, m) = temp("movenoop");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "A".into(), due_date: None, updated: "u".into(), done: false }], "f").unwrap();
+        let op = m.enqueue_edit(5, "project_id", Some("3"), "3", &iso(NOW)).unwrap(); // 拖回原项目
+        let upd = StubUpdater::ok_all();
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let edits = vec![FieldEdit { field: "project_id".into(), base: Some("3".into()), new: "3".into(), ts_unix: NOW }];
+        let r = push_task_ops(&upd, &fetcher, &m, 5, &edits, &[op], None).await.unwrap();
+        assert_eq!(r, 0, "no-op 移动不请求服务器");
+        assert!(upd.calls.lock().unwrap().is_empty());
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_op_pushes_four_field_payload() {
+        let (_d, m) = temp("movepush");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "A".into(), due_date: None, updated: "u".into(), done: false }], "f").unwrap();
+        m.replace_projects(&[ProjectRow { id: 5, title: "新项目".to_string(), parent_project_id: None }]).unwrap();
+        m.enqueue_edit(5, "project_id", Some("3"), "5", &iso(NOW)).unwrap();
+        // 服务器回显：project_id 按载荷值返回（探针 1 实锤回显语义）
+        let upd = StubUpdater::custom(|id, payload| {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            Ok(TaskRow {
+                id,
+                project_id: v["project_id"].as_i64().unwrap_or(3),
+                title: v["title"].as_str().unwrap_or_default().to_string(),
+                due_date: Some("0001-01-01T00:00:00Z".to_string()),
+                updated: "2026-12-10T09:00:00Z".to_string(),
+                done: false,
+            })
+        });
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &fetcher, &m, NOW).await.unwrap();
+        let calls = upd.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(body["project_id"], serde_json::json!(5), "载荷带目标项目");
+        assert_eq!(body["title"], serde_json::json!("A"), "其余字段镜像行打底");
+        assert_eq!(body["done"], serde_json::json!(false));
+        assert_eq!(out.pushed, 1);
+        drop(calls);
+        assert_eq!(m.task_row(5).unwrap().project_id, 5, "推送成功后镜像行随响应更新");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn move_conflict_server_newer_drops_op() {
+        let (_d, m) = temp("moveconflict");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "A".into(), due_date: None, updated: "u".into(), done: false }], "f").unwrap();
+        // 本地想挪到 4；服务器已把它挪到 5 且 updated 更新（服务器胜）
+        m.enqueue_edit(5, "project_id", Some("3"), "4", &iso(NOW)).unwrap();
+        let server_row = TaskRow { id: 5, project_id: 5, title: "A".into(), due_date: None, updated: iso(NOW + 60), done: false };
+        let upd = StubUpdater::ok_all();
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let stub = stub_routes(vec![server_row]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &fetcher, &m, NOW).await.unwrap();
+        assert_eq!(out.pushed, 0);
+        assert_eq!(out.dropped_conflicts, 1, "服务器 newer → 本地 op 丢弃");
+        assert!(!out.drop_details.is_empty(), "丢弃留痕");
+        assert!(upd.calls.lock().unwrap().is_empty());
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
 }
 
 // ---------- M2 Task 4 实现: 推送引擎 ----------
@@ -1902,6 +2023,7 @@ fn field_value_of(r: &crate::api::TaskRow, field: &str) -> Option<String> {
         "title" => Some(r.title.clone()),
         "due_date" => r.due_date.clone(),
         "done" => Some(if r.done { "true".to_string() } else { "false".to_string() }),
+        "project_id" => Some(r.project_id.to_string()),
         _ => None,
     }
 }
@@ -2148,6 +2270,11 @@ pub async fn push_task_ops<U: crate::api::TaskUpdater, F: crate::api::TaskFetche
     payload.insert(
         "done".to_string(),
         ov("done").unwrap_or(serde_json::Value::Bool(base_row.done)),
+    );
+    // M3：恒带四字段（spec §5.2 裁定——端点省略语义按字段异化，恒带最稳）
+    payload.insert(
+        "project_id".to_string(),
+        ov("project_id").unwrap_or(serde_json::Value::Number(serde_json::Number::from(base_row.project_id))),
     );
     let snap_alive: Vec<i64> = fresh
         .iter()
