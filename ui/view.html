@@ -65,23 +65,29 @@
       /* ---------- 主区 ---------- */
       #main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
       #band {
-        flex: none; padding: 14px 18px 12px; color: #fff;
-        display: flex; align-items: flex-end; gap: 12px;
+        flex: none; padding: 12px 18px 10px; color: #fff;
+        display: flex; align-items: center; gap: 12px;
       }
+      .band-titles { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
       #band.myday { background: linear-gradient(135deg, #2a56a8, #4a7bd0); }
       #band.planned { background: linear-gradient(135deg, #3b78d8, #6aa0e8); }
       #band.all { background: linear-gradient(135deg, #46566e, #5d7191); }
       #band.proj { background: linear-gradient(135deg, #232a38, #2f3850); }
-      #bandTitle { font-size: 20px; font-weight: 700; }
-      #bandSub { font-size: 11px; opacity: .85; margin-left: 2px; }
+      #bandTitle { font-size: 20px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+      #bandSub { font-size: 11px; opacity: .85; white-space: nowrap; }
       #refresh {
-        margin-left: auto; font: inherit; font-size: 12px;
+        flex: none; font: inherit; font-size: 12px;
         background: rgba(255,255,255,.16); color: #fff;
         border: 1px solid rgba(255,255,255,.28); border-radius: 6px;
         padding: 3px 10px; cursor: pointer;
       }
       #refresh:disabled { opacity: .5; cursor: default; }
-      #syncinfo { font-size: 11px; color: rgba(255,255,255,.8); white-space: nowrap; }
+      /* 离线是常态：错误文案可任意长——占满剩余宽度截断，绝不把刷新挤出去（I4） */
+      #syncinfo {
+        flex: 1 1 auto; min-width: 0;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 11px; color: rgba(255,255,255,.8); text-align: right;
+      }
       #syncinfo.stale { color: #ffd9a0; }
       #taskList { flex: 1; overflow-y: auto; padding: 6px 14px 14px; }
       /* ---------- 分区 ---------- */
@@ -142,6 +148,7 @@
       }
       #addInput:focus { border-color: #4a72d6; box-shadow: 0 0 0 2px #2b3852; }
       #addInput::placeholder { color: #6b7280; }
+      #addHint { font-size: 11px; color: #6fd08a; padding: 4px 4px 0; }
       /* ---------- 弹层（duePop/projPop/ctxMenu，M2/M3.1 原样） ---------- */
       #duePop {
         position: fixed; z-index: 10; display: flex; gap: 6px; align-items: center;
@@ -208,13 +215,18 @@
     </aside>
     <main id="main">
       <div id="band" class="myday">
-        <span id="bandTitle">我的一天</span>
-        <span id="bandSub"></span>
+        <div class="band-titles">
+          <span id="bandTitle">我的一天</span>
+          <span id="bandSub"></span>
+        </div>
         <span id="syncinfo">…</span>
         <button id="refresh">刷新</button>
       </div>
       <div id="taskList"></div>
-      <div id="addBar"><input id="addInput" placeholder="＋ 添加任务，回车即记" autocomplete="off" /></div>
+      <div id="addBar">
+        <input id="addInput" placeholder="＋ 添加任务，回车即记" autocomplete="off" />
+        <div id="addHint" hidden></div>
+      </div>
     </main>
     <div id="duePop" hidden>
       <input type="date" id="dueInput" />

@@ -64,7 +64,7 @@ function renderSidebar(groups) {
     groups.overdue.length + groups.today.length + groups.tomorrow.length + groups.later.length + groups.none.length;
   $("cntMyday").textContent = cntMyday || "";
   $("cntPlanned").textContent = cntPlanned || "";
-  $("cntAll").textContent = data.tasks.length || "";
+  $("cntAll").textContent = data.tasks.filter((t) => !t.donePending).length || ""; // I2：不含已完成待同步行
   document.querySelectorAll("#smartNav .nav-item").forEach((el) => {
     el.classList.toggle("selected", sel.kind === "smart" && sel.id === el.dataset.view);
   });
@@ -73,11 +73,11 @@ function renderSidebar(groups) {
 
 function renderTreeInto() {
   const box = $("projTree");
-  if (sel.kind === "smart" && data.projects.length === 0) {
-    box.innerHTML = `<div class="empty-hint">暂无项目</div>`;
+  if (projectChildren(null).length === 0) {
+    box.innerHTML = `<div class="empty-hint">暂无项目</div>`; // 只有虚拟项目(-2)时也提示，不是空白（M3.2 minor 5）
     return;
   }
-  box.innerHTML = renderTree(null, 0);
+  box.innerHTML = renderTree(null);
   box.querySelectorAll(".tree-label").forEach((el) => {
     el.addEventListener("click", () => {
       sel = { kind: "proj", id: Number(el.dataset.id) };
@@ -103,7 +103,7 @@ function bandParts(groups) {
     return { cls: "all", title: "全部", sub: `${data.tasks.length} 项` };
   }
   const proj = data.projects.find((p) => p.id === sel.id);
-  const n = aggregateTasks(sel.id).length;
+  const n = aggregateTasks(sel.id).filter((t) => !t.donePending).length; // I2：与列表口径一致
   return { cls: "proj", title: proj?.title || `#${sel.id}`, sub: `${n} 项 · 含子项目` };
 }
 
@@ -126,6 +126,7 @@ function renderBand(groups) {
       : "尚未同步 · 显示本地数据";
     si.className = "stale";
   }
+  si.title = si.textContent; // 长错误文案截断后悬停可见全文（I4）
 }
 
 // ---------- 分区路由（唯一事实来源，spec §三） ----------
@@ -154,12 +155,12 @@ function listSections(groups) {
       ];
       return [...s, pendSec, doneSec];
     }
-    // all：平铺（项目名进 meta）
-    const flat = [...data.tasks].sort(sortDueTitle);
+    // all：平铺（项目名进 meta）；donePending 行只在已完成分区出现一次（I2）
+    const flat = data.tasks.filter((t) => !t.donePending).sort(sortDueTitle);
     return [{ key: "all", label: "", cls: "sec-sec", rows: flat }, pendSec, doneSec];
   }
-  // proj：子树任务 + 子树相关 ⏳
-  const rows = aggregateTasks(sel.id).slice().sort(sortDueTitle);
+  // proj：子树任务（不含 donePending，I2）+ 子树相关 ⏳
+  const rows = aggregateTasks(sel.id).filter((t) => !t.donePending).sort(sortDueTitle);
   const flat = [{ key: "proj", label: "", cls: "sec-sec", rows }, pendSec, doneSec];
   return flat;
 }
@@ -265,7 +266,7 @@ function aggregateTasks(pid) {
   return data.tasks.filter((t) => subtreeIds(pid).has(t.projectId));
 }
 
-function renderTree(pid, depth) {
+function renderTree(pid) {
   const nodes = projectChildren(pid).sort((a, b) => a.title.localeCompare(b.title, "zh"));
   let html = "";
   for (const p of nodes) {
@@ -274,7 +275,8 @@ function renderTree(pid, depth) {
     const selected = sel.kind === "proj" && sel.id === p.id ? "selected" : "";
     html += `<div class="tree-node">`;
     html += `<span class="tree-label ${empty} ${selected}" data-id="${p.id}">${esc(p.title)} <span class="count">${count}</span></span>`;
-    html += renderTree(p.id, depth + 1);
+    const kids = renderTree(p.id);
+    if (kids) html += `<div class="tree-children">${kids}</div>`; // I3：父子缩进恢复
     html += `</div>`;
   }
   return html;
@@ -406,25 +408,44 @@ document.addEventListener("mousedown", (e) => {
 
 // ---------- 底部添加框（M3.2 新增；常驻区，重渲染不重建） ----------
 
+// I1（final review）：不用 disabled 切换（禁用获焦元素会把焦点丢给 body，中继延迟下每次
+// 提交后键盘失灵）——改用 in-flight 标志防连车，完成后若原先有焦点则恢复
+let addInFlight = false;
+let addHintTimer = null;
+
+function showAddHint(mode) {
+  const el = $("addHint");
+  const where =
+    sel.kind === "smart" && sel.id === "myday" ? "（无日期 · 在「计划内」查看）" : ""; // I5：默认视图不可见的录入选中反馈
+  el.textContent = mode === "sent" ? `✓ 已记入${where}` : "⏳ 已入队，联网后自动补投";
+  el.hidden = false;
+  clearTimeout(addHintTimer);
+  addHintTimer = setTimeout(() => { el.hidden = true; }, 4000);
+}
+
 $("addInput").addEventListener("keydown", async (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key !== "Enter") return;
+  if (addInFlight) return; // 上一条还在路上：忽略（防止同文重复入库）
   const title = $("addInput").value.trim();
   if (!title) return;
   const projectId = sel.kind === "proj" ? sel.id : undefined;
+  addInFlight = true;
+  const hadFocus = document.activeElement === $("addInput");
   try {
-    $("addInput").disabled = true;
     const r = await invoke("quick_add", { title, projectId });
-    $("addInput").disabled = false;
     if (r.mode === "sent" || r.mode === "queued") {
-      $("addInput").value = "";
+      if ($("addInput").value === title) $("addInput").value = ""; // 用户在途中没改字才清，草稿保留
+      showAddHint(r.mode);
       await pull(); // ⏳ 分区立即反映（离线入队 / 在线直投后镜像秒级保鲜）
     } else {
       window.alert?.(r.error || r.mode || "未知状态");
     }
   } catch (err) {
-    $("addInput").disabled = false;
-    window.alert?.(`记录失败：${err.message || err}`);
+    window.alert?.(`记录失败：${err.message || err}`); // 失败草稿保留
+  } finally {
+    addInFlight = false;
+    if (hadFocus) $("addInput").focus();
   }
 });
 
