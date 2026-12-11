@@ -28,7 +28,8 @@
         "width": 720,
         "height": 560,
         "visible": false,
-        "resizable": true
+        "resizable": true,
+        "dragDropEnabled": false
       },
       {
         "label": "settings",

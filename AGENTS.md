@@ -12,7 +12,7 @@
   SQLite 收件箱（outbox），60s 轮询自动补投。设计文档：`docs/superpowers/specs/2026-12-04-vk-local-m0-design.md`
 - **M1（已交付，2026-12-10）**：本地只读镜像，托盘「查看任务…」离线浏览——按时间六组（待同步⏳/逾期/今天/明天/以后/无日期）或按项目树（父项目聚合后代）。独立 60s 同步任务（增量优先、语法失败退化全量、每 600s 全量对账），失败不影响录入补投。设计文档：`docs/superpowers/specs/2026-12-10-m1-local-mirror-design.md`
 - **M2（已交付，2026-12-10）**：双向同步——查看窗离线可编辑（完成/改期/改标题/放弃修改），本地 editlog op 队列秒级生效显示；同步引擎每字段三方合并（base vs 本地新值 vs 服务器现值，时间戳后者胜、2s 内偏差归本地），有未推 op 强制全量拉取（绝不盲推），`POST /api/v1/tasks/{id}` 全三字段推送（省略 due_date＝显式清空——实测）。设计文档：`docs/superpowers/specs/2026-12-10-m2-bidirectional-sync-design.md`
-- **M3（已交付，2026-12-11）**：客户端能力补全——主页面新建项目（含子项目，在线直建＋projects-only 即时刷新树）；快速录入可选目标项目（树形缩进下拉、每次唤出回默认、outbox 行带 project_id、目标被删 404 自动重定向默认项目防楔死）；任务拖拽换项目（editlog `project_id` op，离线可移联网推送、拖错可放弃回滚）；WebView2 右键菜单三窗去除；托盘图标统一为应用图标。设计文档：`docs/superpowers/specs/2026-12-10-m3-client-capabilities-design.md`
+- **M3（已实现 2026-12-11，真机验收待用户复核）**：客户端能力补全——主页面新建项目（含子项目，在线直建＋projects-only 即时刷新树）；快速录入可选目标项目（树形缩进下拉、每次唤出回默认、outbox 行带 project_id、目标被删 404 自动重定向默认项目防楔死）；任务拖拽换项目（editlog `project_id` op，离线可移联网推送、拖错可放弃回滚；**Windows 下 view 窗 `dragDropEnabled:false`——HTML5 拖放的前置开关，Tauri 坑账见下**）；WebView2 右键菜单三窗去除；托盘图标统一为应用图标。设计文档：`docs/superpowers/specs/2026-12-10-m3-client-capabilities-design.md`
 
 ## 已定决策（不要重新讨论）
 
@@ -74,6 +74,7 @@
 | **Tauri CLI 打包 NSIS：github 下载必超时** | `tauri build` 首次要下 `nsis-3.13.zip`（binary-releases）与 nsis_tauri_utils.zip，前者国内直连死超时。对策：① zip 经 `https://gh-proxy.com/https://github.com/...` 前缀代理取回（ghfast.top 反而不通）；② 解压到任意目录，**设环境变量 `NSIS_PATH` 指向含顶层 `makensis.exe` 的目录**（如 `%LOCALAPPDATA%\tauri\NSIS\nsis-3.13`），CLI 即跳过内建下载（`%LOCALAPPDATA%\tauri\NSIS\` 下预铺文件无效——CLI 只认 NSIS_PATH，这是从 cli 的 .node 二进制扫字面量验证的）。nsis_tauri_utils.zip 实测可直连。查 Tauri CLI 行为可扫 `cli.win32-x64-msvc.node` 二进制字符串（比猜源码路径快） |
 | **全局热键独占（迁移过渡期）** | `Alt+Shift+V` 是 Windows 全局独占热键：旧 Electron 版与 Tauri 版**不能同时运行**，后启动者 register 失败（Tauri 版降级为菜单入口不崩溃；spike 曾直接 panic）。切换开发/日常实例前先退出另一个。合成 keybd_event 热键实测**不触发** RegisterHotKey 注册的快捷键，自动化测试别走这条路 |
 | **--no-sandbox 与 --enable-logging** | 本机无控制台启动 electron 必需这两个参数（托盘/GPU 初始化＋日志句柄为空的崩溃）；日常用户双击安装版则不需要 |
+| **Tauri Windows HTML5 拖放（M3 审查实锤）** | 窗口配置 `dragDropEnabled` 默认 true 时，Tauri 用自家文件专用 drop handler 替换 WebView2 的 OLE drop target（wry 对非文件数据一律 DROPEFFECT_NONE）——前端 HTML5 拖放永远收不到 drop，拖了只显示 🚫。对策：用 HTML5 拖放的窗口必须配 `"dragDropEnabled": false`（M3 已加 view 窗）＋ document 级 dragover/drop preventDefault（防外部文件拖入触发 webview 导航） |
 | **package.json 的 name 决定 userData** | name 错了配置和数据库就到别的目录去了（name="p" 时配置在 %APPDATA%\p）。必须为 `vk-local` |
 | **首运行 userData 目录不存在** | better-sqlite3 开库前必须 `fs.mkdirSync(userData, {recursive:true})` |
 | **pwsh -File 按 ANSI 读无 BOM UTF-8** | 脚本里的中文字符串会吃掉引号炸解析器 → dev-sync.ps1 全 ASCII |

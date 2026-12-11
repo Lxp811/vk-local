@@ -1564,7 +1564,8 @@ mod push_tests {
                 }
             } else if u.contains("/api/v1/projects") {
                 if u.contains("page=1") {
-                    Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null}]"#.to_string()))
+                    // id 5 在表内：I2 裁定后 move op 的可推性以「本轮项目表」为准（move_op 测试依赖）
+                    Some(Ok(r#"[{"id":3,"title":"p","parent_project_id":null},{"id":5,"title":"p5","parent_project_id":3}]"#.to_string()))
                 } else {
                     Some(Ok("[]".to_string()))
                 }
@@ -2027,6 +2028,46 @@ mod push_tests {
         std::fs::remove_dir_all(&_d).unwrap();
     }
 
+    // I2（final review）：挪到已删项目的 op 不得触发「任务已删」404 路径——
+    // 只丢 move op 留痕，同任务其它编辑（如 title）必须存活；镜像行不得被清
+    #[tokio::test]
+    async fn move_to_deleted_project_drops_only_move_op() {
+        let (_d, m) = temp("movetodead");
+        m.upsert_tasks(&[TaskRow { id: 5, project_id: 3, title: "A".into(), due_date: None, updated: "u".into(), done: false }], "f").unwrap();
+        m.enqueue_edit(5, "title", Some("A"), "\"B\"", &iso(NOW)).unwrap();
+        m.enqueue_edit(5, "project_id", Some("3"), "99", &iso(NOW + 1)).unwrap(); // 99 已在服务器被删
+        // 本轮拉到的项目表只有 3（99 不在）——目标不存在的事实先于任何 POST
+        let upd = StubUpdater::custom(|id, payload| {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            Ok(TaskRow {
+                id,
+                project_id: v["project_id"].as_i64().unwrap_or(3),
+                title: v["title"].as_str().unwrap_or_default().to_string(),
+                due_date: Some("0001-01-01T00:00:00Z".to_string()),
+                updated: "2026-12-11T09:00:00Z".to_string(),
+                done: false,
+            })
+        });
+        let fetcher = StubFetcher::with(|id| Ok(tr(id, "x", "srv", false)));
+        let stub = stub_routes(vec![tr(5, "A", "old", false)]);
+        let api = VikunjaApi::new("http://x", "t", stub);
+        let out = sync_once(&api, &upd, &fetcher, &m, NOW).await.unwrap();
+        assert_eq!(out.pushed, 1, "title 编辑存活并推送");
+        let calls = upd.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(body["title"], serde_json::json!("B"), "推送的是存活编辑");
+        assert_eq!(body["project_id"], serde_json::json!(3), "载荷打底=镜像行现值（move op 已被丢）");
+        drop(calls);
+        let lines = out.drop_details.join("\n");
+        assert!(lines.contains("目标项目") && lines.contains("99"), "move op 丢弃留痕：{lines}");
+        assert!(m.task_row(5).is_some(), "镜像行绝不被 404 路径清掉");
+        let ops = m.pending_ops().unwrap();
+        assert!(ops.iter().all(|o| o.field != "project_id"), "move op 已删");
+        m.close();
+        std::fs::remove_dir_all(&_d).unwrap();
+    }
+
     #[tokio::test]
     async fn move_conflict_server_newer_drops_op() {
         let (_d, m) = temp("moveconflict");
@@ -2134,6 +2175,37 @@ async fn m2_sync_pending<T: crate::api::Transport, U: crate::api::TaskUpdater, F
             }
         }
         if kept.is_empty() || push_failed.is_some() {
+            continue;
+        }
+        // I2（final review）：挪到「本轮项目表里不存在」的目标 → 只丢 move op 并留痕，
+        // 绝不让 POST 的 404 走「任务已删」路径连坐清掉同任务其它编辑与镜像行
+        let alive_project_ids: std::collections::HashSet<i64> = projects.iter().map(|p| p.id).collect();
+        kept.retain(|fe| {
+            if fe.field != "project_id" {
+                return true;
+            }
+            let target = serde_json::from_str::<serde_json::Value>(&fe.new)
+                .ok()
+                .and_then(|v| v.as_i64());
+            let target_ok = target.map(|n| n > 0 && alive_project_ids.contains(&n)).unwrap_or(false);
+            if !target_ok {
+                let ids: Vec<i64> = pending
+                    .iter()
+                    .filter(|o| o.task_id == g.task_id && o.field == "project_id")
+                    .map(|o| o.id)
+                    .collect();
+                mirror.delete_ops(&ids);
+                let line = format!(
+                    "task {} 的移动 op 丢弃：目标项目 {} 不在本轮项目表（服务器已删或不存在），同任务其它编辑保留",
+                    g.task_id,
+                    target.unwrap_or(0)
+                );
+                eprintln!("[vk-local] merge move-target: {line}");
+                drop_details.push(line);
+            }
+            target_ok
+        });
+        if kept.is_empty() {
             continue;
         }
         // 3. 推送（快照 op id 限本 task；失败分叉见 push_task_ops）

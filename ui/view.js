@@ -345,7 +345,9 @@ async function openProjPop() {
   $("projName").focus();
 }
 
+let projSaving = false;
 async function saveNewProject() {
+  if (projSaving) return; // I1（final review）：中继延迟下双击/连按 Enter 会建出重复项目
   const name = $("projName").value.trim();
   if (!name) {
     $("projErr").textContent = "项目名称不能为空";
@@ -353,12 +355,19 @@ async function saveNewProject() {
   }
   const pv = $("projParent").value;
   const parentId = pv === "0" ? null : Number(pv);
+  projSaving = true;
+  $("projSave").disabled = true;
+  $("projSave").textContent = "创建中…";
   try {
     await invoke("create_project", { title: name, parentId });
     $("projPop").hidden = true;
     // 树刷新由 mirror-updated → pull → render 完成（服务器态拉回后才出现，绝不本地造假节点）
   } catch (e) {
     $("projErr").textContent = String(e); // 离线=连接失败文案，弹层内如实显示
+  } finally {
+    projSaving = false;
+    $("projSave").disabled = false;
+    $("projSave").textContent = "保存";
   }
 }
 
@@ -417,6 +426,11 @@ $("projTree").addEventListener("drop", (e) => {
 });
 
 document.addEventListener("dragend", clearDropHints);
+
+// C1（final review）：dragDropEnabled:false 后 Tauri 不再接管 drop——外部文件拖入
+// webview 会触发导航，document 级拦掉（页面内的树 drop 已在 #projTree 处理）
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => e.preventDefault());
 
 // ---------- 装配 ----------
 
