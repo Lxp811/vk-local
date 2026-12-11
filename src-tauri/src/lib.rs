@@ -644,9 +644,9 @@ pub fn run() {
                 }
             }
 
-            // 托盘：始终创建，图标沿用 Electron 时代的 assets/tray.png（编译期嵌入）
+            // 托盘：始终创建，图标=应用图标（M3 起与安装包/开始菜单同源；Electron 时代占位图已删）
             use tauri::tray::TrayIconBuilder;
-            const TRAY_PNG: &[u8] = include_bytes!("../../assets/tray.png");
+            const TRAY_PNG: &[u8] = include_bytes!("../icons/32x32.png");
             let icon = tauri::image::Image::from_bytes(TRAY_PNG)
                 .map_err(|e| format!("tray icon: {e}"))?
                 .to_owned();
