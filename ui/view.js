@@ -439,6 +439,7 @@ let ctxProjectId = null;   // 增加任务的预选项目（null=默认项目）
 
 function hideCtxMenu() {
   $("ctxMenu").hidden = true;
+  document.querySelectorAll(".item.ctx-target").forEach((el) => el.classList.remove("ctx-target"));
 }
 
 document.addEventListener("contextmenu", (e) => {
@@ -449,6 +450,8 @@ document.addEventListener("contextmenu", (e) => {
     hideCtxMenu(); // 工具条/项目树：保持无菜单
     return;
   }
+  document.querySelectorAll(".item.ctx-target").forEach((el) => el.classList.remove("ctx-target"));
+  if (item) item.classList.add("ctx-target"); // 菜单开着期间目标行可见（删除对象不迷路）
   ctxTaskId = item ? Number(item.dataset.id) : null;
   if (item) {
     ctxProjectId = Number(item.dataset.project); // 任务行右键：预选该任务所在项目
