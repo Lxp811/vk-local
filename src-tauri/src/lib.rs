@@ -457,13 +457,41 @@ pub struct ViewData {
     pub last_sync_ok: bool,
     pub last_sync_at: Option<String>,
     pub last_sync_error: Option<String>,
+    pub default_project_id: Option<i64>,
+}
+
+// ---------- M3.2 Task 1: defaultProjectId 契约 ----------
+
+#[cfg(test)]
+mod view_data_tests {
+    use super::*;
+
+    fn vd(default_project_id: Option<i64>) -> ViewData {
+        ViewData {
+            tasks: vec![],
+            pending: vec![],
+            projects: vec![],
+            last_sync_ok: true,
+            last_sync_at: None,
+            last_sync_error: None,
+            default_project_id,
+        }
+    }
+
+    #[test]
+    fn view_data_serializes_default_project_id() {
+        let v = serde_json::to_value(&vd(Some(5))).unwrap();
+        assert_eq!(v["defaultProjectId"], serde_json::json!(5), "camelCase 字段名是前端路由契约");
+        let v2 = serde_json::to_value(&vd(None)).unwrap();
+        assert!(v2["defaultProjectId"].is_null(), "未解析= null（⏳ 行只在智能清单兜底可见）");
+    }
 }
 
 #[tauri::command]
 fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
     let st = shared.lock().unwrap();
     let (Some(outbox), Some(mirror)) = (st.outbox.as_ref(), st.mirror.as_ref()) else {
-        return ViewData { tasks: vec![], pending: vec![], projects: vec![], last_sync_ok: false, last_sync_at: None, last_sync_error: None };
+        return ViewData { tasks: vec![], pending: vec![], projects: vec![], last_sync_ok: false, last_sync_at: None, last_sync_error: None, default_project_id: st.project_id };
     };
     let tasks = mirror
         .view_rows()
@@ -513,7 +541,7 @@ fn view_data(shared: tauri::State<'_, Arc<SharedApp>>) -> ViewData {
         .filter_map(|k| mirror.meta_get(k).and_then(|v| v.parse::<i64>().ok()))
         .max()
         .map(|v| v.to_string());
-    ViewData { tasks, pending, projects, last_sync_ok, last_sync_at, last_sync_error: last_sync_error.filter(|v| !v.is_empty()) }
+    ViewData { tasks, pending, projects, last_sync_ok, last_sync_at, last_sync_error: last_sync_error.filter(|v| !v.is_empty()), default_project_id: st.project_id }
 }
 
 #[tauri::command]
