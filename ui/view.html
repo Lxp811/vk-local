@@ -5,233 +5,217 @@
     <title>vk-local 任务</title>
     <style>
       * { box-sizing: border-box; }
-      /* hidden 属性必须可见地生效：#duePop 的 display:flex 会压过 UA 的 [hidden] 样式 */
+      /* hidden 属性必须可见地生效：弹层有 display:flex 的显式样式会压过 UA 的 [hidden] */
       [hidden] { display: none !important; }
       body {
-        font: 14px "Microsoft YaHei", system-ui, sans-serif;
+        font: 13.5px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
         margin: 0;
         background: #1e2430;
         color: #e8eaf0;
         height: 100vh;
         display: flex;
-        flex-direction: column;
-      }
-      #bar {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 10px 14px;
-        border-bottom: 1px solid #2a3140;
-        background: #232a38;
-        flex: none;
-      }
-      #bar button {
-        font: inherit;
-        padding: 5px 12px;
-        background: #2a3140;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 6px;
-        cursor: pointer;
-      }
-      #bar button.active { background: #4a72d6; border-color: #4a72d6; }
-      #bar button:disabled { opacity: 0.5; cursor: default; }
-      #syncinfo { color: #9fb3d9; font-size: 12px; margin-left: auto; }
-      #syncinfo.stale { color: #e0a24a; }
-      #main { flex: 1; overflow: hidden; display: flex; }
-      #timeView { flex: 1; overflow-y: auto; padding: 10px 14px 20px; }
-      #projView { flex: 1; display: none; overflow: hidden; }
-      #projSide {
-        width: 240px;
-        border-right: 1px solid #2a3140;
         overflow: hidden;
+      }
+      /* ---------- 侧栏 ---------- */
+      #side {
+        width: 230px;
+        flex: none;
+        background: #171c26;
+        border-right: 1px solid #2a3140;
         display: flex;
         flex-direction: column;
+        padding: 10px 8px;
+        gap: 2px;
       }
-      #projBar { padding: 8px; border-bottom: 1px solid #2a3140; flex: none; }
-      #projBar button {
-        font: inherit;
-        font-size: 12px;
-        width: 100%;
-        padding: 5px 0;
-        background: #2a3140;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 6px;
-        cursor: pointer;
+      .side-hdr { font-size: 14px; font-weight: 600; color: #e8eaf0; padding: 4px 10px 10px; }
+      .side-sec {
+        font-size: 11px; font-weight: 700; color: #6b7280;
+        letter-spacing: .5px; padding: 10px 10px 4px;
+        display: flex; align-items: center; justify-content: space-between;
       }
-      #projBar button:hover { background: #35406a; }
-      #projTree {
-        flex: 1;
-        overflow-y: auto;
-        padding: 8px 0;
+      .nav-item {
+        display: flex; align-items: center; gap: 9px;
+        padding: 7px 10px; border-radius: 6px;
+        color: #cfd5e0; cursor: pointer; font-size: 13px;
+        user-select: none;
       }
-      #projTasks { flex: 1; overflow-y: auto; padding: 10px 14px 20px; }
-      .group h3 {
-        margin: 14px 0 6px;
-        font-size: 13px;
-        color: #9fb3d9;
-        border-bottom: 1px solid #2a3140;
-        padding-bottom: 4px;
+      .nav-item:hover { background: #232b3a; }
+      .nav-item.selected { background: #2b3852; color: #9cc0ff; font-weight: 600; }
+      .nav-item .ico { width: 18px; text-align: center; flex: none; }
+      .nav-item .cnt { margin-left: auto; font-size: 11px; color: #6b7280; }
+      #addProj {
+        font: inherit; font-size: 12px; line-height: 1;
+        background: none; border: 1px solid #39415a; color: #8a93a5;
+        border-radius: 5px; padding: 2px 7px; cursor: pointer;
       }
-      .group.overdue h3 { color: #e07a7a; }
-      .group.today h3 { color: #7ee787; }
-      .group.pending h3 { color: #e0a24a; }
-      .group.done h3 { color: #6b7280; }
-      .item { padding: 5px 2px; line-height: 1.5; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
-      .item .meta { color: #8a8f98; font-size: 12px; }
-      .item.pending-item .meta { color: #e0a24a; }
-      .item.done-pending-item { opacity: 0.55; }
-      .done-chk { accent-color: #4a72d6; transform: translateY(1px); }
-      .task-title { cursor: text; }
-      .title-input {
-        font: inherit;
-        background: #1a1f29;
-        color: #e8eaf0;
-        border: 1px solid #4a72d6;
-        border-radius: 4px;
-        padding: 1px 6px;
-        width: 70%;
-        min-width: 200px;
-      }
-      .due-chip { color: #9fb3d9; font-size: 12px; text-decoration: none; border-bottom: 1px dashed #39415a; }
-      .due-chip:hover { color: #e8eaf0; }
-      .pending-badge { font-size: 12px; }
-      .discard-link { color: #8a6d3b; font-size: 12px; text-decoration: none; }
-      .discard-link:hover { color: #e0a24a; }
-      .tree-node { padding: 2px 0 2px 0; }
+      #addProj:hover { background: #232b3a; color: #e8eaf0; }
+      #projTree { flex: 1; overflow-y: auto; margin-top: 2px; }
+      .tree-node { padding: 1px 0; }
       .tree-label {
-        padding: 4px 10px;
-        cursor: pointer;
-        border-radius: 5px;
-        display: block;
+        display: flex; align-items: center; gap: 6px;
+        padding: 6px 10px; cursor: pointer; border-radius: 6px;
+        color: #cfd5e0;
       }
-      .tree-label:hover { background: #2a3140; }
-      .tree-label.selected { background: #35406a; }
+      .tree-label:hover { background: #232b3a; }
+      .tree-label.selected { background: #2b3852; color: #9cc0ff; font-weight: 600; }
       .tree-label.empty { color: #6b7280; }
       .tree-children { padding-left: 16px; }
-      .count { color: #6b7280; font-size: 12px; }
-      .empty-hint { color: #6b7280; padding: 20px 0; text-align: center; }
+      .count { color: #6b7280; font-size: 11px; margin-left: auto; }
+      .empty-hint { color: #6b7280; padding: 24px 0; text-align: center; }
+      /* ---------- 主区 ---------- */
+      #main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+      #band {
+        flex: none; padding: 14px 18px 12px; color: #fff;
+        display: flex; align-items: flex-end; gap: 12px;
+      }
+      #band.myday { background: linear-gradient(135deg, #2a56a8, #4a7bd0); }
+      #band.planned { background: linear-gradient(135deg, #3b78d8, #6aa0e8); }
+      #band.all { background: linear-gradient(135deg, #46566e, #5d7191); }
+      #band.proj { background: linear-gradient(135deg, #232a38, #2f3850); }
+      #bandTitle { font-size: 20px; font-weight: 700; }
+      #bandSub { font-size: 11px; opacity: .85; margin-left: 2px; }
+      #refresh {
+        margin-left: auto; font: inherit; font-size: 12px;
+        background: rgba(255,255,255,.16); color: #fff;
+        border: 1px solid rgba(255,255,255,.28); border-radius: 6px;
+        padding: 3px 10px; cursor: pointer;
+      }
+      #refresh:disabled { opacity: .5; cursor: default; }
+      #syncinfo { font-size: 11px; color: rgba(255,255,255,.8); white-space: nowrap; }
+      #syncinfo.stale { color: #ffd9a0; }
+      #taskList { flex: 1; overflow-y: auto; padding: 6px 14px 14px; }
+      /* ---------- 分区 ---------- */
+      .sec {
+        font-size: 11px; font-weight: 700; letter-spacing: .4px;
+        color: #8a93a5; padding: 12px 8px 4px;
+        border-bottom: 1px solid #262e3d; margin-bottom: 2px;
+      }
+      .sec-sec { color: #8a93a5; }
+      .sec-overdue { color: #e07a7a; }
+      .sec-today { color: #6fd08a; }
+      .sec-pend { color: #e0a24a; }
+      .sec-done { color: #6b7280; }
+      /* ---------- 任务行 ---------- */
+      .item {
+        display: flex; align-items: center; gap: 11px;
+        padding: 8px 10px; border-radius: 6px;
+        flex-wrap: nowrap;
+      }
+      .item:hover { background: #232b3a; }
+      .item .meta { color: #7d8698; font-size: 11.5px; margin-left: auto; white-space: nowrap; }
+      .item.pending-item { cursor: default; }
+      .item.pending-item .meta { color: #e0a24a; }
+      .item.done-pending-item { opacity: .6; }
+      .task-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: text; }
+      .item.is-done .task-title { color: #7d8698; text-decoration: line-through; }
+      /* 圆形勾选框（To Do 式） */
+      .done-chk {
+        appearance: none; -webkit-appearance: none;
+        width: 17px; height: 17px; flex: none; margin: 0;
+        border: 2px solid #4a5568; border-radius: 50%;
+        background: transparent; cursor: pointer; padding: 0;
+        display: inline-flex; align-items: center; justify-content: center;
+      }
+      .done-chk:checked { background: #4a72d6; border-color: #4a72d6; }
+      .done-chk:checked::before { content: "✓"; font-size: 11px; color: #fff; }
+      .title-input {
+        font: inherit;
+        background: #1a1f29; color: #e8eaf0;
+        border: 1px solid #4a72d6; border-radius: 4px;
+        padding: 1px 6px; width: 70%; min-width: 200px;
+      }
+      .due-chip { color: #9fb3d9; font-size: 11.5px; text-decoration: none; border-bottom: 1px dashed #39415a; white-space: nowrap; }
+      .due-chip:hover { color: #e8eaf0; }
+      .due-chip.warn { color: #e07a7a; }
+      .pending-badge { font-size: 12px; }
+      .discard-link { color: #8a6d3b; font-size: 11.5px; text-decoration: none; white-space: nowrap; }
+      .discard-link:hover { color: #e0a24a; }
+      .item.ctx-target { background: #35406a; outline: 1px solid #4a72d6; }
+      /* ---------- 底部添加框（常驻，重渲染区之外） ---------- */
+      #addBar { flex: none; margin: 6px 14px 12px; }
+      #addInput {
+        width: 100%; font: inherit; font-size: 13.5px;
+        padding: 9px 12px;
+        background: #232a38; color: #e8eaf0;
+        border: 1px solid #39415a; border-radius: 8px;
+        outline: none;
+      }
+      #addInput:focus { border-color: #4a72d6; box-shadow: 0 0 0 2px #2b3852; }
+      #addInput::placeholder { color: #6b7280; }
+      /* ---------- 弹层（duePop/projPop/ctxMenu，M2/M3.1 原样） ---------- */
       #duePop {
-        position: fixed;
-        z-index: 10;
-        display: flex;
-        gap: 6px;
-        align-items: center;
-        background: #232a38;
-        border: 1px solid #39415a;
-        border-radius: 8px;
-        padding: 8px 10px;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+        position: fixed; z-index: 10; display: flex; gap: 6px; align-items: center;
+        background: #232a38; border: 1px solid #39415a; border-radius: 8px;
+        padding: 8px 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
       }
       #duePop input[type="date"] {
-        font: inherit;
-        background: #1a1f29;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 4px;
-        padding: 2px 6px;
-        color-scheme: dark;
+        font: inherit; background: #1a1f29; color: #e8eaf0;
+        border: 1px solid #39415a; border-radius: 4px;
+        padding: 2px 6px; color-scheme: dark;
       }
       #duePop button {
-        font: inherit;
-        font-size: 12px;
-        padding: 3px 8px;
-        background: #2a3140;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 5px;
-        cursor: pointer;
+        font: inherit; font-size: 12px; padding: 3px 8px;
+        background: #2a3140; color: #e8eaf0;
+        border: 1px solid #39415a; border-radius: 5px; cursor: pointer;
       }
       #duePop button:hover { background: #35406a; }
-      /* M3：新建项目弹层（duePop 同族） */
       #projPop {
-        position: fixed;
-        z-index: 10;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-        background: #232a38;
-        border: 1px solid #39415a;
-        border-radius: 8px;
-        padding: 10px 12px;
-        width: 240px;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+        position: fixed; z-index: 10; display: flex; flex-direction: column; gap: 8px;
+        background: #232a38; border: 1px solid #39415a; border-radius: 8px;
+        padding: 10px 12px; width: 240px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
       }
       #projPop input[type="text"] {
-        font: inherit;
-        background: #1a1f29;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 4px;
-        padding: 4px 8px;
+        font: inherit; background: #1a1f29; color: #e8eaf0;
+        border: 1px solid #39415a; border-radius: 4px; padding: 4px 8px;
       }
       #projPop select {
-        font: inherit;
-        font-size: 13px;
-        background: #1a1f29;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 4px;
-        padding: 4px 6px;
-        color-scheme: dark;
+        font: inherit; font-size: 13px; background: #1a1f29; color: #e8eaf0;
+        border: 1px solid #39415a; border-radius: 4px; padding: 4px 6px; color-scheme: dark;
       }
       #projPop .row { display: flex; gap: 6px; justify-content: flex-end; }
       #projPop button {
-        font: inherit;
-        font-size: 12px;
-        padding: 3px 10px;
-        background: #2a3140;
-        color: #e8eaf0;
-        border: 1px solid #39415a;
-        border-radius: 5px;
-        cursor: pointer;
+        font: inherit; font-size: 12px; padding: 3px 10px;
+        background: #2a3140; color: #e8eaf0;
+        border: 1px solid #39415a; border-radius: 5px; cursor: pointer;
       }
       #projPop button:hover { background: #35406a; }
       #projPop #projErr { color: #e07a7a; font-size: 12px; min-height: 14px; }
-      .tree-label.drop-hint { outline: 1px dashed #4a72d6; background: #35406a; }
-      /* M3.1：自定义右键菜单（原生菜单保持屏蔽） */
       #ctxMenu {
-        position: fixed;
-        z-index: 20;
-        background: #232a38;
-        border: 1px solid #39415a;
-        border-radius: 8px;
-        padding: 4px;
-        min-width: 132px;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+        position: fixed; z-index: 20;
+        background: #232a38; border: 1px solid #39415a; border-radius: 8px;
+        padding: 4px; min-width: 132px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
       }
       .ctx-item {
-        padding: 6px 12px;
-        font-size: 13px;
-        border-radius: 5px;
-        cursor: pointer;
-        color: #e8eaf0;
+        padding: 6px 12px; font-size: 13px; border-radius: 5px;
+        cursor: pointer; color: #e8eaf0;
       }
       .ctx-item:hover { background: #35406a; }
       .ctx-item.danger:hover { background: #5a2a35; color: #e07a7a; }
-      /* 右键菜单开着期间的目标行高亮（删除对象可见） */
-      .item.ctx-target { background: #35406a; outline: 1px solid #4a72d6; border-radius: 4px; }
+      .tree-label.drop-hint { outline: 1px dashed #4a72d6; background: #35406a; }
     </style>
     <script type="module" src="./view.js"></script>
   </head>
   <body>
-    <div id="bar">
-      <button id="v-time" class="active">按时间</button>
-      <button id="v-proj">按项目</button>
-      <button id="refresh">刷新</button>
-      <span id="syncinfo">…</span>
-    </div>
-    <div id="main">
-      <div id="timeView"></div>
-      <div id="projView">
-        <div id="projSide">
-          <div id="projBar"><button id="newProj" title="在选中项目下新建（可选顶级）">＋ 新建项目</button></div>
-          <div id="projTree"></div>
-        </div>
-        <div id="projTasks"></div>
+    <aside id="side">
+      <div class="side-hdr">vk-local</div>
+      <nav id="smartNav">
+        <div class="nav-item" data-view="myday"><span class="ico">✨</span>我的一天<span class="cnt" id="cntMyday"></span></div>
+        <div class="nav-item" data-view="planned"><span class="ico">📅</span>计划内<span class="cnt" id="cntPlanned"></span></div>
+        <div class="nav-item" data-view="all"><span class="ico">🏠</span>全部<span class="cnt" id="cntAll"></span></div>
+      </nav>
+      <div class="side-sec"><span>项目</span><button id="addProj" title="新建项目（可选父级）">＋</button></div>
+      <div id="projTree"></div>
+    </aside>
+    <main id="main">
+      <div id="band" class="myday">
+        <span id="bandTitle">我的一天</span>
+        <span id="bandSub"></span>
+        <span id="syncinfo">…</span>
+        <button id="refresh">刷新</button>
       </div>
-    </div>
+      <div id="taskList"></div>
+      <div id="addBar"><input id="addInput" placeholder="＋ 添加任务，回车即记" autocomplete="off" /></div>
+    </main>
     <div id="duePop" hidden>
       <input type="date" id="dueInput" />
       <button id="dueSave">保存</button>
