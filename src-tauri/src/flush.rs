@@ -46,7 +46,7 @@ pub async fn capture_direct(
     project_id: i64,
     title: &str,
 ) -> (i64, &'static str, Option<i64>, Option<String>) {
-    let id = ob.enqueue(title);
+    let id = ob.enqueue(title, Some(project_id));
     match api.create_task(project_id, title).await {
         Ok(task_id) => {
             ob.mark_sent(id);
@@ -143,8 +143,8 @@ mod tests {
     async fn two_successes_mark_sent_in_order() {
         let (_dir, path) = temp_db("all-ok");
         let ob = Outbox::open(&path).unwrap();
-        ob.enqueue("a");
-        ob.enqueue("b");
+        ob.enqueue("a", None);
+        ob.enqueue("b", None);
         let api = StubApi::ok_all();
         let r = flush_once(&ob, &api, 3).await;
         assert_eq!(r.flushed, 2);
@@ -158,8 +158,8 @@ mod tests {
     async fn first_failure_stops_round_keeps_rest_pending() {
         let (_dir, path) = temp_db("stop");
         let ob = Outbox::open(&path).unwrap();
-        ob.enqueue("会炸的");
-        ob.enqueue("后面的");
+        ob.enqueue("会炸的", None);
+        ob.enqueue("后面的", None);
         let api = StubApi::fail_first();
         let r = flush_once(&ob, &api, 3).await;
         assert_eq!(r.flushed, 0);
@@ -178,7 +178,7 @@ mod tests {
     async fn unauthorized_lands_in_error_field_not_propagated() {
         let (_dir, path) = temp_db("401");
         let ob = Outbox::open(&path).unwrap();
-        ob.enqueue("x");
+        ob.enqueue("x", None);
         let api = StubApi::fail_401();
         let r = flush_once(&ob, &api, 3).await; // 不外抛
         assert_eq!(r.failed, 1);
@@ -205,8 +205,8 @@ mod minors7c {
 async fn flush_result_reports_local_server_pairs() {
     let (_dir, path) = temp_db("pairs");
     let ob = Outbox::open(&path).unwrap();
-    let a = ob.enqueue("第一条");
-    let b = ob.enqueue("第二条");
+    let a = ob.enqueue("第一条", None);
+    let b = ob.enqueue("第二条", None);
     let counter = std::sync::atomic::AtomicUsize::new(0);
     let api = StubApi {
         behavior: Box::new(move |_, _, _| {
@@ -226,8 +226,8 @@ async fn flush_result_reports_local_server_pairs() {
 async fn flush_failure_keeps_pairs_empty_but_prior_pairs_kept() {
     let (_dir, path) = temp_db("pairsfail");
     let ob = Outbox::open(&path).unwrap();
-    ob.enqueue("会炸的");
-    ob.enqueue("第二条");
+    ob.enqueue("会炸的", None);
+    ob.enqueue("第二条", None);
     let api = StubApi::fail_first();
     let r = flush_once(&ob, &api, 3).await;
     assert_eq!(r.flushed, 0);

@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS outbox (
   created_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
   sent_at TEXT,
-  error TEXT
+  error TEXT,
+  project_id INTEGER
 );
 ";
 
@@ -26,6 +27,7 @@ pub struct Row {
     pub created_at: String,
     pub status: String,
     pub error: Option<String>,
+    pub project_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -59,24 +61,46 @@ impl Outbox {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_project_id_column(&conn)?;
         Ok(Outbox { conn: Mutex::new(Some(conn)) })
     }
 
-    pub fn enqueue(&self, title: &str) -> i64 {
+    // M3：升级兼容——旧库（M2 及以前无 project_id 列）补列；旧行 NULL=默认项目（Review Focus 1）
+    fn migrate_project_id_column(conn: &Connection) -> rusqlite::Result<()> {
+        let has_column: bool = conn
+            .prepare("PRAGMA table_info(outbox)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "project_id");
+        if !has_column {
+            conn.execute("ALTER TABLE outbox ADD COLUMN project_id INTEGER", [])?;
+        }
+        Ok(())
+    }
+
+    pub fn enqueue(&self, title: &str, project_id: Option<i64>) -> i64 {
         with_conn!(self, conn, {
             conn.execute(
-                "INSERT INTO outbox (title, created_at) VALUES (?1, ?2)",
-                rusqlite::params![title, now_iso()],
+                "INSERT INTO outbox (title, created_at, project_id) VALUES (?1, ?2, ?3)",
+                rusqlite::params![title, now_iso(), project_id],
             )
             .unwrap();
             conn.last_insert_rowid()
         })
     }
 
+    // M3：404 毒行重定向——清空目标项目，该行改投默认项目（flush.rs 调用）
+    pub fn clear_project(&self, id: i64) {
+        with_conn!(self, conn, {
+            conn.execute("UPDATE outbox SET project_id = NULL WHERE id = ?1", [id])
+                .unwrap();
+        })
+    }
+
     pub fn queue(&self) -> Vec<Row> {
         with_conn!(self, conn, {
         let mut stmt = conn
-            .prepare("SELECT id, title, created_at, status, error FROM outbox WHERE status != 'sent' ORDER BY id")
+            .prepare("SELECT id, title, created_at, status, error, project_id FROM outbox WHERE status != 'sent' ORDER BY id")
             .unwrap();
             stmt.query_map([], |r| {
                 Ok(Row {
@@ -85,6 +109,7 @@ impl Outbox {
                     created_at: r.get(2)?,
                     status: r.get(3)?,
                     error: r.get(4)?,
+                    project_id: r.get(5)?,
                 })
             })
             .unwrap()
@@ -165,7 +190,7 @@ mod tests {
     fn enqueue_then_queue_has_one_row_with_correct_fields() {
         let (_dir, path) = temp_db("fields");
         let ob = Outbox::open(&path).unwrap();
-        let id = ob.enqueue("周报");
+        let id = ob.enqueue("周报", None);
         let q = ob.queue();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].id, id);
@@ -181,7 +206,7 @@ mod tests {
     fn mark_sent_removes_from_queue_and_counts_sent() {
         let (_dir, path) = temp_db("sent");
         let ob = Outbox::open(&path).unwrap();
-        let id = ob.enqueue("a");
+        let id = ob.enqueue("a", None);
         ob.mark_sent(id);
         assert_eq!(ob.queue().len(), 0);
         assert_eq!(ob.counts(), Counts { queue: 0, sent: 1, failed: 0 });
@@ -193,7 +218,7 @@ mod tests {
     fn mark_failed_keeps_row_in_queue_with_error() {
         let (_dir, path) = temp_db("failed");
         let ob = Outbox::open(&path).unwrap();
-        let id = ob.enqueue("b");
+        let id = ob.enqueue("b", None);
         ob.mark_failed(id, "网络炸了");
         let q = ob.queue();
         assert_eq!(q.len(), 1);
@@ -208,9 +233,9 @@ mod tests {
     fn queue_ordered_by_id_and_excludes_sent() {
         let (_dir, path) = temp_db("order");
         let ob = Outbox::open(&path).unwrap();
-        let a = ob.enqueue("a");
-        let b = ob.enqueue("b");
-        let c = ob.enqueue("c");
+        let a = ob.enqueue("a", None);
+        let b = ob.enqueue("b", None);
+        let c = ob.enqueue("c", None);
         ob.mark_sent(b);
         let q = ob.queue();
         let ids: Vec<i64> = q.iter().map(|r| r.id).collect();
@@ -224,7 +249,7 @@ mod tests {
         let (_dir, path) = temp_db("persist");
         {
             let ob1 = Outbox::open(&path).unwrap();
-            ob1.enqueue("持久化");
+            ob1.enqueue("持久化", None);
             ob1.close();
         }
         let ob2 = Outbox::open(&path).unwrap();
@@ -232,6 +257,71 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].title, "持久化");
         ob2.close();
+        fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // ---------- M3 Task 2: project_id 列 ----------
+
+    #[test]
+    fn enqueue_roundtrips_project_id() {
+        let (_dir, path) = temp_db("projid");
+        let ob = Outbox::open(&path).unwrap();
+        let a = ob.enqueue("带项目", Some(7));
+        let b = ob.enqueue("默认", None);
+        let q = ob.queue();
+        assert_eq!(q.len(), 2);
+        let row_a = q.iter().find(|r| r.id == a).unwrap();
+        let row_b = q.iter().find(|r| r.id == b).unwrap();
+        assert_eq!(row_a.project_id, Some(7));
+        assert_eq!(row_b.project_id, None);
+        ob.close();
+        fs::remove_dir_all(&_dir).unwrap();
+    }
+
+    // 升级兼容（Review Focus 1）：旧库（无 project_id 列）迁移后旧行照常在队、按默认项目投递
+    #[test]
+    fn legacy_rows_migrate_to_null_project() {
+        let dir = std::env::temp_dir().join(format!("vk-outbox-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        // 旧表形状（M2 及以前）：无 project_id 列
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE outbox (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               title TEXT NOT NULL,
+               created_at TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending',
+               sent_at TEXT,
+               error TEXT
+             );
+             INSERT INTO outbox (title, created_at) VALUES ('旧行', '2026-12-10T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+        let ob = Outbox::open(&path).unwrap();
+        let q = ob.queue();
+        assert_eq!(q.len(), 1, "旧行仍在队列");
+        assert_eq!(q[0].project_id, None, "旧行迁移为 NULL=默认项目");
+        ob.enqueue("新行", Some(9));
+        let q2 = ob.queue();
+        let new_row = q2.iter().find(|r| r.title == "新行").unwrap();
+        assert_eq!(new_row.project_id, Some(9), "迁移后新行可带项目");
+        ob.close();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clear_project_nulls_target_row() {
+        let (_dir, path) = temp_db("clearproj");
+        let ob = Outbox::open(&path).unwrap();
+        let id = ob.enqueue("待重定向", Some(9));
+        ob.clear_project(id);
+        let q = ob.queue();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].project_id, None, "clear_project 后该行改投默认项目");
+        ob.close();
         fs::remove_dir_all(&_dir).unwrap();
     }
 }
@@ -250,7 +340,7 @@ mod close_tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("outbox.db");
         let ob = Outbox::open(&path).unwrap();
-        ob.enqueue("checkpoint 数据");
+        ob.enqueue("checkpoint 数据", None);
         ob.close();
         // WAL 被 TRUNCATE：文件不存在或 0 字节
         let wal = dir.join("outbox.db-wal");

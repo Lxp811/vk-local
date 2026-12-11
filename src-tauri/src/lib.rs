@@ -405,7 +405,7 @@ async fn quick_add(app: AppHandle, shared: tauri::State<'_, Arc<SharedApp>>, tit
             CaptureResult { mode: mode.into(), task_id, queue: None, error: err }
         }
         _ => {
-            ob.enqueue(&title);
+            ob.enqueue(&title, None);
             CaptureResult { mode: "queued".into(), task_id: None, queue: Some(ob.counts().queue), error: None }
         }
     };
