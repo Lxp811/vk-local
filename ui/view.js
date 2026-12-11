@@ -65,9 +65,10 @@ function render() {
 // ---------- 任务条目（两视图共用） ----------
 
 function renderTaskItem(t, showProject) {
-  // outbox 待投行（M1 语义）：无编辑控件
+  // outbox 待投行（M1 语义）：无编辑控件；M3 显示目标项目名（Task 6 带出）
   if (t.pending) {
-    return `<div class="item pending-item">${esc(t.title)}<span class="meta">⏳ 待同步 · 记于 ${fmtTime(unixFromIso(t.createdAt))}</span></div>`;
+    const where = t.projectTitle ? ` → ${esc(t.projectTitle)}` : "";
+    return `<div class="item pending-item">${esc(t.title)}<span class="meta">⏳ 待同步${where} · 记于 ${fmtTime(unixFromIso(t.createdAt))}</span></div>`;
   }
   const metaParts = [];
   if (showProject && t.projectTitle) metaParts.push(esc(t.projectTitle));
@@ -80,7 +81,8 @@ function renderTaskItem(t, showProject) {
     ? ` <a href="#" class="discard-link" data-id="${t.id}">放弃本地修改</a>`
     : "";
   const meta = `<span class="meta">${metaParts.join(" · ")}${metaParts.length ? " · " : ""}${dueChip}</span>`;
-  return `<div class="item ${t.donePending ? "done-pending-item" : ""}">${doneChk}<span class="task-title" data-id="${t.id}" title="点击编辑标题">${esc(t.title)}</span>${meta}${badge}${discard}</div>`;
+  // M3：非 pending 行可拖拽换项目（data-project 供 drop 时判「拖回原项目」no-op）
+  return `<div class="item ${t.donePending ? "done-pending-item" : ""}" draggable="true" data-id="${t.id}" data-project="${t.projectId}">${doneChk}<span class="task-title" data-id="${t.id}" title="点击编辑标题">${esc(t.title)}</span>${meta}${badge}${discard}</div>`;
 }
 
 function unixFromIso(iso) {
@@ -368,6 +370,53 @@ $("projName").addEventListener("keydown", (e) => {
   if (e.key === "Enter") saveNewProject();
   else if (e.key === "Escape") $("projPop").hidden = true;
 });
+
+// ---------- 拖拽换项目（M3：project_id op，离线可移联网推送） ----------
+
+const clearDropHints = () =>
+  document.querySelectorAll(".tree-label.drop-hint").forEach((el) => el.classList.remove("drop-hint"));
+
+$("main").addEventListener("dragstart", (e) => {
+  const item = e.target.closest(".item[data-id]");
+  if (!item) return;
+  e.dataTransfer.setData(
+    "text/plain",
+    JSON.stringify({ id: Number(item.dataset.id), projectId: Number(item.dataset.project) })
+  );
+  e.dataTransfer.effectAllowed = "move";
+});
+
+$("projTree").addEventListener("dragover", (e) => {
+  const label = e.target.closest(".tree-label");
+  if (!label) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  clearDropHints();
+  label.classList.add("drop-hint");
+});
+
+$("projTree").addEventListener("dragleave", (e) => {
+  const label = e.target.closest(".tree-label");
+  if (label) label.classList.remove("drop-hint");
+});
+
+$("projTree").addEventListener("drop", (e) => {
+  const label = e.target.closest(".tree-label");
+  clearDropHints();
+  if (!label) return;
+  e.preventDefault();
+  let payload;
+  try {
+    payload = JSON.parse(e.dataTransfer.getData("text/plain"));
+  } catch {
+    return;
+  }
+  const targetPid = Number(label.dataset.id);
+  if (!payload || payload.projectId === targetPid) return; // 拖回原项目＝无操作（引擎 no-op 过滤兜底）
+  saveEdit(payload.id, "project_id", targetPid);
+});
+
+document.addEventListener("dragend", clearDropHints);
 
 // ---------- 装配 ----------
 
