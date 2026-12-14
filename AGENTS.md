@@ -31,6 +31,7 @@
 | 快捷键 | 固定 `Alt+Shift+V`（M0 不做自定义） |
 | **禁止事项** | **禁止用 Syncthing 同步任何 SQLite 文件**：运行中库文件同步 = 损坏/冲突副本/数据分裂（三次论证过，见设计文档与对话记录）。本地↔服务器只走 REST API |
 | 打包 | 日常跑：托盘常驻的 `src-tauri\target\debug\vk-local.exe`（或 `pnpm dev`）；安装包 `pnpm dist`（tauri build → NSIS） |
+| **Vicu 接棒（2026-12-14）** | Vicu（MIT，github.com/rendyhd/Vicu，已装 3.0.0 于 `D:\001_program_exe\Vicu`）真机试用对照明显占优（清单与结论：`docs/vicu-trial-checklist.md`）；**日常主力让位 Vicu**，README 已标注推荐，vk-local 转实验田/参考实现（Tauri 轻量化、离线优先架构）。Vicu 与 vk-local/QQ 秘书同走服务器 API、无缝并存；Vicu 默认热键与本项目相同（Alt+Shift+V），并行时改掉一个。甘特/看板类规划视图仍走 Vikunja 自带 web（AGPL，只参考思路） |
 
 ## 环境事实
 
@@ -48,6 +49,7 @@
 | Rust 工具链（2026-12-09 装） | rustup 装在 `%USERPROFILE%\.cargo`（rustc/cargo 1.100.1，stable-msvc）；rustup 与 crates 均走镜像（rustup 时设 `RUSTUP_DIST_SERVER=https://rsproxy.cn`，`~/.cargo/config.toml` 里 crates.io 换 rsproxy-sparse）。**VS 18 Enterprise 的 MSVC rustc 认得**（vswhere 带 `VC.Tools` 过滤可查；node-gyp 认不出是它自己老）。crates.io API 国内不通，查版本用 rsproxy sparse 索引 `https://rsproxy.cn/index/<前2>/<次2>/<crate名>` |
 | spike-tauri/ | ADR-0001 的 Tauri 验证骨架（gitignore 不入库），包含 rusqlite 探针＋托盘/热键/失焦隐藏全套。**运行时独占 `Alt+Shift+V`**，与 vk-local 不能并跑；M3/M5 主观测试完托盘菜单退出即可 |
 | 调试日志 | 应用 bootlog 在 `%APPDATA%/com.vk.local/bootlog.txt`（M2 setup→M3 config→M4 ready 三步）；仓库根 `*.txt`、`*.log` 一律不入库（.gitignore 通配），历史探针输出留磁盘即可 |
+| GitHub 发布（2026-12-14） | 仓库 `https://github.com/Lxp811/vk-local`（推前审计过：HEAD＋全部 108 历史提交无 token/JWT/Bearer 字面量，config.json/.env 从未入库）。推送凭据走 GCM（身份 Lxp811）；git 已配 **scoped 代理** `http.https://github.com.proxy=127.0.0.1:7892`（仅 github.com 走本地代理，代理软件关闭时 push 会失败，`git config --global --unset http.https://github.com.proxy` 可撤）。仓库建仓时疑似私有（公开与否在 GitHub Settings 确认）；提交身份是 QQ 邮箱（李小朋 <2420726721@qq.com>），**公开仓库会暴露邮箱**——要公开前先决定是否接受/改 noreply |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
 
