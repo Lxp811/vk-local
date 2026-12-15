@@ -49,7 +49,7 @@
 | Rust 工具链（2026-12-09 装） | rustup 装在 `%USERPROFILE%\.cargo`（rustc/cargo 1.100.1，stable-msvc）；rustup 与 crates 均走镜像（rustup 时设 `RUSTUP_DIST_SERVER=https://rsproxy.cn`，`~/.cargo/config.toml` 里 crates.io 换 rsproxy-sparse）。**VS 18 Enterprise 的 MSVC rustc 认得**（vswhere 带 `VC.Tools` 过滤可查；node-gyp 认不出是它自己老）。crates.io API 国内不通，查版本用 rsproxy sparse 索引 `https://rsproxy.cn/index/<前2>/<次2>/<crate名>` |
 | spike-tauri/ | ADR-0001 的 Tauri 验证骨架（gitignore 不入库），包含 rusqlite 探针＋托盘/热键/失焦隐藏全套。**运行时独占 `Alt+Shift+V`**，与 vk-local 不能并跑；M3/M5 主观测试完托盘菜单退出即可 |
 | 调试日志 | 应用 bootlog 在 `%APPDATA%/com.vk.local/bootlog.txt`（M2 setup→M3 config→M4 ready 三步）；仓库根 `*.txt`、`*.log` 一律不入库（.gitignore 通配），历史探针输出留磁盘即可 |
-| GitHub 发布（2026-12-14） | 仓库 `https://github.com/Lxp811/vk-local`（推前审计过：HEAD＋全部 108 历史提交无 token/JWT/Bearer 字面量，config.json/.env 从未入库）。推送凭据走 GCM（身份 Lxp811）；git 已配 **scoped 代理** `http.https://github.com.proxy=127.0.0.1:7892`（仅 github.com 走本地代理，代理软件关闭时 push 会失败，`git config --global --unset http.https://github.com.proxy` 可撤）。仓库建仓时疑似私有（公开与否在 GitHub Settings 确认）；提交身份是 QQ 邮箱（李小朋 <2420726721@qq.com>），**公开仓库会暴露邮箱**——要公开前先决定是否接受/改 noreply |
+| GitHub 发布（2026-12-14） | 仓库 `https://github.com/Lxp811/vk-local`（推前审计过：HEAD＋全部 108 历史提交无 token/JWT/Bearer 字面量，config.json/.env 从未入库）。推送凭据走 GCM（身份 Lxp811）。**git 直连 GitHub 可用（2026-12-15 实测 push 成功）**；曾配 scoped 代理 `127.0.0.1:7892` 已撤——代理软件关闭时它反而断链，直连为主，若哪天直连超时再设 `git config --global http.https://github.com.proxy http://127.0.0.1:7892`。仓库建仓时疑似私有（公开与否在 GitHub Settings 确认）；提交身份是 QQ 邮箱（李小朋 <2420726721@qq.com>），**公开仓库会暴露邮箱**——要公开前先决定是否接受/改 noreply |
 
 ## 已验证的 Vikunja API 事实（v2.8.0，勿凭记忆）
 
